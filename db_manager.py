@@ -165,9 +165,27 @@ ALLOWED_TABLES = frozenset([
     'email_verifications', 'captcha_codes', 'message_notifications',
     'user_settings', 'risk_control_logs', 'default_reply_records', 'card_item_relations',
     'message_filters', 'quick_phrases', 'auto_reply_message_logs',
+    'ai_call_logs', 'llm_capability_cache', 'sales_stage_events',
     'item_replay', 'old_notification_channels', 'legacy_delivery_rules',
     'old_keywords', 'backup_cookies'
 ])
+
+# 已付款订单状态（含退款中：退款中也属于已付款后的售后阶段）
+PAID_ORDER_STATUSES = frozenset({
+    'pending_ship', 'shipped', 'completed', 'refunding',
+    '已付款', '待发货', '待收货', '交易成功', '2',
+})
+
+# 退款/关闭订单状态（比普通售后更具体）
+REFUND_ORDER_STATUSES = frozenset({
+    'refunding', 'cancelled', 'refund_success', 'refunded',
+    '退款中', '退款成功', '已退款', '交易关闭',
+})
+
+# 只有最近一段时间内的退款/关闭订单才作为强退款信号，
+# 避免买家很久以前关闭的订单让当前咨询永久停留在退款阶段。
+REFUND_ORDER_SIGNAL_DAYS = 30
+
 
 class DBManager:
     """SQLite数据库管理，持久化存储Cookie和关键字"""
@@ -853,6 +871,12 @@ class DBManager:
 
     def _migrate_database(self, cursor):
         """执行数据库迁移"""
+        # AI 迁移独立执行：即使其他迁移步骤失败，也不能让 AI 功能静默失效
+        try:
+            self._migrate_ai_phase2(cursor)
+        except Exception as e:
+            logger.error(f"AI 数据库迁移失败（AI 功能可能不可用）: {e}")
+
         try:
             # 检查cards表是否存在image_url列
             cursor.execute("PRAGMA table_info(cards)")
@@ -885,6 +909,167 @@ class DBManager:
             logger.error(f"数据库迁移失败: {e}")
             # 迁移失败不应该阻止程序启动
             pass
+
+    @staticmethod
+    def _table_columns(cursor, table_name: str) -> set:
+        """读取表字段名（表名仅限内部常量，不接受外部输入）"""
+        cursor.execute(f"PRAGMA table_info({table_name})")
+        return {row[1] for row in cursor.fetchall()}
+
+    def _backup_database_file(self, reason: str) -> Optional[str]:
+        """迁移前使用 SQLite backup API 备份数据库，返回备份路径"""
+        if not self.db_path or self.db_path == ':memory:':
+            return None
+        try:
+            backup_dir = os.path.join(os.path.dirname(self.db_path) or '.', 'backups')
+            os.makedirs(backup_dir, exist_ok=True)
+            timestamp = time.strftime("%Y%m%d_%H%M%S")
+            basename = os.path.splitext(os.path.basename(self.db_path))[0]
+            backup_path = os.path.join(backup_dir, f"{basename}_{reason}_{timestamp}.db")
+            self.conn.commit()
+            backup_conn = sqlite3.connect(backup_path)
+            try:
+                self.conn.backup(backup_conn)
+            finally:
+                backup_conn.close()
+            logger.info(f"数据库迁移前备份完成: {backup_path}")
+            return backup_path
+        except Exception as e:
+            logger.error(f"数据库迁移前备份失败（继续迁移）: {e}")
+            return None
+
+    def _migrate_ai_phase2(self, cursor):
+        """迁移 AI 兼容层、售前售后阶段和调用观测字段
+
+        设计原则：
+        - 只做 ALTER TABLE ADD COLUMN / CREATE TABLE IF NOT EXISTS，不删除历史数据；
+        - 首次发现缺列时先备份数据库；
+        - 经验库只做“售后标签”回填，不删除任何经验。
+        """
+        column_migrations = [
+            ('ai_reply_settings', 'backup_model_name', 'TEXT'),
+            ('ai_reply_settings', 'backup_api_key', 'TEXT'),
+            ('ai_reply_settings', 'backup_base_url', 'TEXT'),
+            ('ai_reply_settings', 'extra_body_json', 'TEXT'),
+            ('ai_reply_settings', 'fallback_reply', 'TEXT'),
+            ('ai_conversations', 'sales_stage', 'TEXT'),
+            ('ai_conversations', 'stage_confidence', 'REAL'),
+            ('ai_conversations', 'stage_reason', 'TEXT'),
+            ('agent_lessons', 'sales_stage', 'TEXT'),
+            ('auto_reply_message_logs', 'sales_stage', 'TEXT'),
+            ('auto_reply_message_logs', 'ai_model', 'TEXT'),
+            ('auto_reply_message_logs', 'finish_reason', 'TEXT'),
+            ('auto_reply_message_logs', 'latency_ms', 'INTEGER'),
+            ('auto_reply_message_logs', 'prompt_tokens', 'INTEGER'),
+            ('auto_reply_message_logs', 'completion_tokens', 'INTEGER'),
+            ('auto_reply_message_logs', 'error_type', 'TEXT'),
+        ]
+
+        missing = []
+        for table_name, column_name, column_type in column_migrations:
+            try:
+                if column_name not in self._table_columns(cursor, table_name):
+                    missing.append((table_name, column_name, column_type))
+            except Exception as e:
+                logger.warning(f"检查 {table_name}.{column_name} 失败: {e}")
+
+        if missing:
+            self._backup_database_file("ai_phase2")
+            for table_name, column_name, column_type in missing:
+                try:
+                    cursor.execute(f"ALTER TABLE {table_name} ADD COLUMN {column_name} {column_type}")
+                    logger.info(f"数据库迁移：{table_name} 添加 {column_name}")
+                except Exception as e:
+                    logger.error(f"数据库迁移失败 {table_name}.{column_name}: {e}")
+
+        cursor.execute('''
+        CREATE TABLE IF NOT EXISTS ai_call_logs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            cookie_id TEXT,
+            chat_id TEXT,
+            item_id TEXT,
+            purpose TEXT DEFAULT 'reply',
+            provider TEXT,
+            model TEXT,
+            base_url_host TEXT,
+            sales_stage TEXT,
+            finish_reason TEXT,
+            latency_ms INTEGER DEFAULT 0,
+            prompt_tokens INTEGER DEFAULT 0,
+            completion_tokens INTEGER DEFAULT 0,
+            reasoning_tokens INTEGER DEFAULT 0,
+            attempts INTEGER DEFAULT 1,
+            success BOOLEAN DEFAULT TRUE,
+            fallback_used BOOLEAN DEFAULT FALSE,
+            error_type TEXT,
+            error_message TEXT,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+        ''')
+        cursor.execute('CREATE INDEX IF NOT EXISTS idx_ai_call_logs_cookie_created ON ai_call_logs(cookie_id, created_at)')
+        cursor.execute('CREATE INDEX IF NOT EXISTS idx_ai_call_logs_success ON ai_call_logs(success, created_at)')
+
+        cursor.execute('''
+        CREATE TABLE IF NOT EXISTS llm_capability_cache (
+            provider_key TEXT PRIMARY KEY,
+            cookie_id TEXT,
+            base_url_host TEXT,
+            model TEXT,
+            param_mode TEXT DEFAULT 'max_tokens',
+            temperature_enabled BOOLEAN DEFAULT TRUE,
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+        ''')
+
+        cursor.execute('''
+        CREATE TABLE IF NOT EXISTS sales_stage_events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            cookie_id TEXT NOT NULL,
+            chat_id TEXT,
+            user_id TEXT,
+            item_id TEXT,
+            sales_stage TEXT NOT NULL,
+            confidence REAL DEFAULT 0.0,
+            reason TEXT,
+            source TEXT DEFAULT 'system',
+            message_text TEXT,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+        ''')
+        cursor.execute('CREATE INDEX IF NOT EXISTS idx_stage_events_chat ON sales_stage_events(cookie_id, chat_id, created_at)')
+
+        # 订单查询索引：售前/售后判定按买家维度查询
+        # 老库若缺少 buyer_id 列，索引失败不应中断后续迁移
+        try:
+            cursor.execute('CREATE INDEX IF NOT EXISTS idx_orders_buyer ON orders(cookie_id, buyer_id)')
+        except Exception as e:
+            logger.warning(f"创建买家订单索引失败（不影响启动）: {e}")
+
+        # 经验库售后标签回填（只更新标签，不删除数据；通过 system_settings 保证只执行一次）
+        try:
+            cursor.execute("SELECT value FROM system_settings WHERE key = 'migration_agent_lessons_stage_v1'")
+            row = cursor.fetchone()
+            if not row or row[0] != '1':
+                cursor.execute('''
+                UPDATE agent_lessons
+                SET sales_stage = 'post_sale'
+                WHERE sales_stage IS NULL
+                  AND (
+                    lesson_text LIKE '%退款%' OR lesson_text LIKE '%退货%' OR
+                    lesson_text LIKE '%售后%' OR lesson_text LIKE '%退订%' OR
+                    lesson_text LIKE '%投诉%' OR lesson_text LIKE '%补发%' OR
+                    lesson_text LIKE '%换货%' OR lesson_text LIKE '%维修%' OR
+                    lesson_text LIKE '%保修%'
+                  )
+                ''')
+                updated = cursor.rowcount
+                cursor.execute('''
+                INSERT OR REPLACE INTO system_settings (key, value, description, updated_at)
+                VALUES ('migration_agent_lessons_stage_v1', '1', '经验库售后阶段标签回填', CURRENT_TIMESTAMP)
+                ''')
+                logger.info(f"经验库售后标签回填完成: {updated} 条（仅打标签，未删除）")
+        except Exception as e:
+            logger.warning(f"经验库售后标签回填失败（不影响启动）: {e}")
 
     def _update_cards_table_constraints(self, cursor):
         """更新cards表的CHECK约束以支持image类型"""
@@ -2285,7 +2470,22 @@ class DBManager:
                     if 'vision_base_url' in settings:
                         update_parts.append('vision_base_url = ?')
                         values.append(settings['vision_base_url'].strip() if settings['vision_base_url'] else None)
-                    
+                    if 'backup_model_name' in settings:
+                        update_parts.append('backup_model_name = ?')
+                        values.append(settings['backup_model_name'].strip() if settings['backup_model_name'] else None)
+                    if 'backup_api_key' in settings:
+                        update_parts.append('backup_api_key = ?')
+                        values.append(settings['backup_api_key'].strip() if settings['backup_api_key'] else None)
+                    if 'backup_base_url' in settings:
+                        update_parts.append('backup_base_url = ?')
+                        values.append(settings['backup_base_url'].strip() if settings['backup_base_url'] else None)
+                    if 'extra_body_json' in settings:
+                        update_parts.append('extra_body_json = ?')
+                        values.append(settings['extra_body_json'].strip() if settings['extra_body_json'] else None)
+                    if 'fallback_reply' in settings:
+                        update_parts.append('fallback_reply = ?')
+                        values.append(settings['fallback_reply'].strip() if settings['fallback_reply'] else None)
+
                     if not update_parts:
                         logger.debug(f"AI回复设置没有变更: {cookie_id}")
                         return True
@@ -2300,9 +2500,10 @@ class DBManager:
                     cursor.execute('''
                     INSERT INTO ai_reply_settings
                     (cookie_id, ai_enabled, model_name, api_key, base_url, vision_model_name, vision_api_key, vision_base_url,
+                     backup_model_name, backup_api_key, backup_base_url, extra_body_json, fallback_reply,
                      max_discount_percent, max_discount_amount, max_bargain_rounds,
                      custom_prompts, updated_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
                     ''', (
                         cookie_id,
                         settings.get('ai_enabled', False),
@@ -2312,6 +2513,11 @@ class DBManager:
                         settings.get('vision_model_name').strip() if settings.get('vision_model_name') else None,
                         settings.get('vision_api_key').strip() if settings.get('vision_api_key') else None,
                         settings.get('vision_base_url').strip() if settings.get('vision_base_url') else None,
+                        settings.get('backup_model_name').strip() if settings.get('backup_model_name') else None,
+                        settings.get('backup_api_key').strip() if settings.get('backup_api_key') else None,
+                        settings.get('backup_base_url').strip() if settings.get('backup_base_url') else None,
+                        settings.get('extra_body_json').strip() if settings.get('extra_body_json') else None,
+                        settings.get('fallback_reply').strip() if settings.get('fallback_reply') else None,
                         settings.get('max_discount_percent', 10),
                         settings.get('max_discount_amount', 100),
                         settings.get('max_bargain_rounds', 3),
@@ -2341,6 +2547,7 @@ class DBManager:
                 cursor = self.conn.cursor()
                 cursor.execute('''
                 SELECT ai_enabled, model_name, api_key, base_url, vision_model_name, vision_api_key, vision_base_url,
+                       backup_model_name, backup_api_key, backup_base_url, extra_body_json, fallback_reply,
                        max_discount_percent, max_discount_amount, max_bargain_rounds,
                        custom_prompts
                 FROM ai_reply_settings WHERE cookie_id = ?
@@ -2354,7 +2561,7 @@ class DBManager:
                 system_model = self.get_system_setting('ai_model') or DEFAULT_MODEL
                 
                 # 获取系统级别的视觉模型设置作为默认值
-                system_vision_api_key = self.get_system_setting('ai_vision_api_key') or ''
+                system_vision_api_key = self.get_system_setting('ai_vision_api_key') or os.getenv('QNAIGC_API_KEY', '')
                 system_vision_base_url = self.get_system_setting('ai_vision_api_url') or os.getenv('QNAIGC_BASE_URL', 'https://api.qnaigc.com/v1')
                 system_vision_model = self.get_system_setting('ai_vision_model') or os.getenv('QNAIGC_VISION_MODEL', 'google/gemini-3.5-flash')
                 
@@ -2364,11 +2571,13 @@ class DBManager:
                     account_api_key = result[2]
                     account_base_url = result[3]
                     
-                    # 如果账号值为空或等于硬编码默认值，则使用系统设置
-                    use_model = account_model if (account_model and account_model != DEFAULT_MODEL) else system_model
+                    # 账号值非空即尊重账号选择（即使等于常量默认值）。
+                    # 旧逻辑把等于 qwen-plus / DashScope 默认地址的账号值当作“未配置”，
+                    # 导致账号显式选择的模型被系统设置覆盖。
+                    use_model = account_model if account_model else system_model
                     use_api_key = account_api_key if account_api_key else system_api_key
-                    use_base_url = account_base_url if (account_base_url and account_base_url != DEFAULT_BASE_URL) else system_base_url
-                    
+                    use_base_url = account_base_url if account_base_url else system_base_url
+
                     # 视觉模型：账号级 > 系统级 > 环境变量
                     account_vision_model = result[4]
                     account_vision_api_key = result[5]
@@ -2376,7 +2585,7 @@ class DBManager:
                     use_vision_model = account_vision_model if account_vision_model else system_vision_model
                     use_vision_api_key = account_vision_api_key if account_vision_api_key else system_vision_api_key
                     use_vision_base_url = account_vision_base_url if account_vision_base_url else system_vision_base_url
-                    
+
                     return {
                         'ai_enabled': bool(result[0]),
                         'model_name': use_model,
@@ -2385,10 +2594,15 @@ class DBManager:
                         'vision_model_name': use_vision_model,
                         'vision_api_key': use_vision_api_key,
                         'vision_base_url': use_vision_base_url,
-                        'max_discount_percent': result[7],
-                        'max_discount_amount': result[8],
-                        'max_bargain_rounds': result[9],
-                        'custom_prompts': result[10]
+                        'backup_model_name': result[7] or '',
+                        'backup_api_key': result[8] or '',
+                        'backup_base_url': result[9] or '',
+                        'extra_body_json': result[10] or '',
+                        'fallback_reply': result[11] or '',
+                        'max_discount_percent': result[12],
+                        'max_discount_amount': result[13],
+                        'max_bargain_rounds': result[14],
+                        'custom_prompts': result[15]
                     }
                 else:
                     # 账号没有设置，使用系统设置作为默认值
@@ -2400,6 +2614,11 @@ class DBManager:
                         'vision_model_name': system_vision_model,
                         'vision_api_key': system_vision_api_key,
                         'vision_base_url': system_vision_base_url,
+                        'backup_model_name': '',
+                        'backup_api_key': '',
+                        'backup_base_url': '',
+                        'extra_body_json': '',
+                        'fallback_reply': '',
                         'max_discount_percent': 10,
                         'max_discount_amount': 100,
                         'max_bargain_rounds': 3,
@@ -2413,8 +2632,13 @@ class DBManager:
                     'api_key': '',
                     'base_url': 'https://dashscope.aliyuncs.com/compatible-mode/v1',
                     'vision_model_name': os.getenv('QNAIGC_VISION_MODEL', 'google/gemini-3.5-flash'),
-                    'vision_api_key': '',
+                    'vision_api_key': os.getenv('QNAIGC_API_KEY', ''),
                     'vision_base_url': os.getenv('QNAIGC_BASE_URL', 'https://api.qnaigc.com/v1'),
+                    'backup_model_name': '',
+                    'backup_api_key': '',
+                    'backup_base_url': '',
+                    'extra_body_json': '',
+                    'fallback_reply': '',
                     'max_discount_percent': 10,
                     'max_discount_amount': 100,
                     'max_bargain_rounds': 3,
@@ -3141,7 +3365,10 @@ class DBManager:
                            message_text: str = None, reply_strategy: str = 'none',
                            matched_keyword: str = None, reply_text: str = None,
                            reply_image_url: str = None, send_status: str = 'unknown',
-                           error_message: str = None) -> Optional[int]:
+                           error_message: str = None, sales_stage: str = None,
+                           ai_model: str = None, finish_reason: str = None,
+                           latency_ms: int = None, prompt_tokens: int = None,
+                           completion_tokens: int = None, error_type: str = None) -> Optional[int]:
         """添加自动回复日志（非阻塞，失败不中断主流程）"""
         try:
             with self.lock:
@@ -3149,11 +3376,13 @@ class DBManager:
                 self._execute_sql(cursor, """INSERT INTO auto_reply_message_logs
                     (cookie_id, user_id, chat_id, item_id, sender_user_id, sender_user_name,
                      message_text, reply_strategy, matched_keyword, reply_text, reply_image_url,
-                     send_status, error_message)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                     send_status, error_message, sales_stage, ai_model, finish_reason,
+                     latency_ms, prompt_tokens, completion_tokens, error_type)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                     (cookie_id, user_id, chat_id, item_id, sender_user_id, sender_user_name,
                      message_text, reply_strategy, matched_keyword, reply_text, reply_image_url,
-                     send_status, error_message))
+                     send_status, error_message, sales_stage, ai_model, finish_reason,
+                     latency_ms, prompt_tokens, completion_tokens, error_type))
                 self.conn.commit()
                 return cursor.lastrowid
         except Exception as e:
@@ -3195,12 +3424,16 @@ class DBManager:
                 params.extend([limit, offset])
                 self._execute_sql(cursor, f"""SELECT id, cookie_id, user_id, chat_id, item_id,
                     sender_user_id, sender_user_name, message_text, reply_strategy, matched_keyword,
-                    reply_text, reply_image_url, send_status, error_message, created_at
+                    reply_text, reply_image_url, send_status, error_message, created_at,
+                    sales_stage, ai_model, finish_reason, latency_ms, prompt_tokens,
+                    completion_tokens, error_type
                     FROM auto_reply_message_logs{where_clause}
                     ORDER BY created_at DESC LIMIT ? OFFSET ?""", tuple(params))
                 cols = ['id', 'cookie_id', 'user_id', 'chat_id', 'item_id', 'sender_user_id',
                         'sender_user_name', 'message_text', 'reply_strategy', 'matched_keyword',
-                        'reply_text', 'reply_image_url', 'send_status', 'error_message', 'created_at']
+                        'reply_text', 'reply_image_url', 'send_status', 'error_message', 'created_at',
+                        'sales_stage', 'ai_model', 'finish_reason', 'latency_ms', 'prompt_tokens',
+                        'completion_tokens', 'error_type']
                 return [dict(zip(cols, row)) for row in cursor.fetchall()]
             except Exception as e:
                 logger.error(f"获取自动回复日志失败: {e}")
@@ -3802,77 +4035,59 @@ class DBManager:
                 return False
 
     def get_active_lessons(self, cookie_id: str, item_id: str = None, limit: int = 5,
-                          customer_type: str = None) -> List[Dict]:
-        """获取活跃经验（优先：商品+类型双匹配 > 商品匹配 > 类型匹配 > 通用）"""
+                          customer_type: str = None, sales_stage: str = None) -> List[Dict]:
+        """获取活跃经验（优先：商品+类型双匹配 > 商品匹配 > 类型匹配 > 通用）
+
+        售前阶段会排除标记为售后/退款的经验，以及售后操作型经验，
+        避免把退款/补发话术注入到售前回复里。
+        """
         with self.lock:
             try:
                 cursor = self.conn.cursor()
+
+                stage_clause = ""
+                if sales_stage == 'pre_sale':
+                    stage_clause = "AND COALESCE(sales_stage, '') NOT IN ('post_sale', 'refund')"
+                elif sales_stage in ('post_sale', 'refund'):
+                    stage_clause = "AND COALESCE(sales_stage, '') <> 'pre_sale'"
+
+                # 多取一些候选，再用 Python 做售后操作型经验的细过滤
+                fetch_limit = max(limit * 4, limit + 10)
+                cursor.execute(f'''
+                SELECT id, lesson_text, category, effectiveness_score, sales_stage
+                FROM agent_lessons
+                WHERE cookie_id = ? AND is_active = TRUE
+                  AND (item_id = ? OR customer_type = ? OR item_id IS NULL)
+                  {stage_clause}
+                ORDER BY
+                    CASE
+                        WHEN item_id = ? AND customer_type = ? THEN 0
+                        WHEN item_id = ? THEN 1
+                        WHEN customer_type = ? THEN 2
+                        ELSE 3
+                    END,
+                    effectiveness_score DESC, created_at DESC
+                LIMIT ?
+                ''', (cookie_id, item_id, customer_type,
+                      item_id, customer_type, item_id, customer_type, fetch_limit))
+
+                from utils.sales_stage import is_lesson_allowed_for_stage
+
                 lessons = []
-                seen_ids = set()
-
-                # 1. 商品 + 客户类型 双匹配（最高优先）
-                if item_id and customer_type:
-                    cursor.execute('''
-                    SELECT id, lesson_text, category, effectiveness_score
-                    FROM agent_lessons
-                    WHERE cookie_id = ? AND item_id = ? AND customer_type = ? AND is_active = TRUE
-                    ORDER BY effectiveness_score DESC, created_at DESC LIMIT ?
-                    ''', (cookie_id, item_id, customer_type, limit))
-                    for row in cursor.fetchall():
-                        if row[0] not in seen_ids:
-                            seen_ids.add(row[0])
-                            lessons.append({'lesson_text': row[1], 'category': row[2], 'effectiveness_score': row[3]})
-
-                # 2. 商品匹配
-                remaining = limit - len(lessons)
-                if item_id and remaining > 0:
-                    not_in_clause = f"AND id NOT IN ({','.join(['?']*len(seen_ids))})" if seen_ids else ""
-                    sql_params = [cookie_id, item_id] + list(seen_ids) + [remaining]
-                    cursor.execute(f'''
-                    SELECT id, lesson_text, category, effectiveness_score
-                    FROM agent_lessons
-                    WHERE cookie_id = ? AND item_id = ? AND is_active = TRUE
-                    {not_in_clause}
-                    ORDER BY effectiveness_score DESC, created_at DESC LIMIT ?
-                    ''', sql_params)
-                    for row in cursor.fetchall():
-                        if row[0] not in seen_ids:
-                            seen_ids.add(row[0])
-                            lessons.append({'lesson_text': row[1], 'category': row[2], 'effectiveness_score': row[3]})
-
-                # 3. 客户类型匹配
-                remaining = limit - len(lessons)
-                if customer_type and remaining > 0:
-                    not_in_clause = f"AND id NOT IN ({','.join(['?']*len(seen_ids))})" if seen_ids else ""
-                    sql_params = [cookie_id, customer_type] + list(seen_ids) + [remaining]
-                    cursor.execute(f'''
-                    SELECT id, lesson_text, category, effectiveness_score
-                    FROM agent_lessons
-                    WHERE cookie_id = ? AND customer_type = ? AND is_active = TRUE
-                    {not_in_clause}
-                    ORDER BY effectiveness_score DESC, created_at DESC LIMIT ?
-                    ''', sql_params)
-                    for row in cursor.fetchall():
-                        if row[0] not in seen_ids:
-                            seen_ids.add(row[0])
-                            lessons.append({'lesson_text': row[1], 'category': row[2], 'effectiveness_score': row[3]})
-
-                # 4. 通用经验
-                remaining = limit - len(lessons)
-                if remaining > 0:
-                    not_in_clause = f"AND id NOT IN ({','.join(['?']*len(seen_ids))})" if seen_ids else ""
-                    sql_params = [cookie_id] + list(seen_ids) + [remaining]
-                    cursor.execute(f'''
-                    SELECT id, lesson_text, category, effectiveness_score
-                    FROM agent_lessons
-                    WHERE cookie_id = ? AND item_id IS NULL AND is_active = TRUE
-                    {not_in_clause}
-                    ORDER BY effectiveness_score DESC, created_at DESC LIMIT ?
-                    ''', sql_params)
-                    for row in cursor.fetchall():
-                        if row[0] not in seen_ids:
-                            seen_ids.add(row[0])
-                            lessons.append({'lesson_text': row[1], 'category': row[2], 'effectiveness_score': row[3]})
+                for row in cursor.fetchall():
+                    lesson = {
+                        'lesson_text': row[1],
+                        'category': row[2],
+                        'effectiveness_score': row[3],
+                        'sales_stage': row[4],
+                    }
+                    if sales_stage and not is_lesson_allowed_for_stage(
+                        lesson['lesson_text'], lesson['sales_stage'], sales_stage
+                    ):
+                        continue
+                    lessons.append(lesson)
+                    if len(lessons) >= limit:
+                        break
 
                 return lessons
             except Exception as e:
@@ -3881,15 +4096,15 @@ class DBManager:
 
     def add_lesson(self, cookie_id: str, item_id: str, lesson_text: str,
                    category: str, source_conversation_ids: str,
-                   customer_type: str = None) -> bool:
-        """添加经验"""
+                   customer_type: str = None, sales_stage: str = None) -> bool:
+        """添加经验（可带售前/售后阶段标签）"""
         with self.lock:
             try:
                 cursor = self.conn.cursor()
                 cursor.execute('''
-                INSERT INTO agent_lessons (cookie_id, item_id, lesson_text, category, customer_type, source_conversation_ids)
-                VALUES (?, ?, ?, ?, ?, ?)
-                ''', (cookie_id, item_id, lesson_text, category, customer_type, source_conversation_ids))
+                INSERT INTO agent_lessons (cookie_id, item_id, lesson_text, category, customer_type, source_conversation_ids, sales_stage)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ''', (cookie_id, item_id, lesson_text, category, customer_type, source_conversation_ids, sales_stage))
                 self.conn.commit()
                 return True
             except Exception as e:
@@ -3949,18 +4164,263 @@ class DBManager:
         with self.lock:
             try:
                 cursor = self.conn.cursor()
-                cursor.execute('''
-                SELECT id, cookie_id, chat_id, user_id, item_id, role, content, intent, created_at
-                FROM ai_conversations
-                WHERE created_at > ?
-                ORDER BY created_at ASC LIMIT ?
-                ''', (since_timestamp, limit))
-                return [{'id': r[0], 'cookie_id': r[1], 'chat_id': r[2], 'user_id': r[3],
-                         'item_id': r[4], 'role': r[5], 'content': r[6], 'intent': r[7],
-                         'created_at': r[8]} for r in cursor.fetchall()]
+                try:
+                    cursor.execute('''
+                    SELECT id, cookie_id, chat_id, user_id, item_id, role, content, intent,
+                           created_at, sales_stage
+                    FROM ai_conversations
+                    WHERE created_at > ?
+                    ORDER BY created_at ASC LIMIT ?
+                    ''', (since_timestamp, limit))
+                    rows = cursor.fetchall()
+                    return [{'id': r[0], 'cookie_id': r[1], 'chat_id': r[2], 'user_id': r[3],
+                             'item_id': r[4], 'role': r[5], 'content': r[6], 'intent': r[7],
+                             'created_at': r[8], 'sales_stage': r[9]} for r in rows]
+                except sqlite3.OperationalError as schema_error:
+                    if 'no such column' not in str(schema_error):
+                        raise
+                    # 迁移尚未完成时的兼容路径：不带阶段列读取
+                    cursor.execute('''
+                    SELECT id, cookie_id, chat_id, user_id, item_id, role, content, intent, created_at
+                    FROM ai_conversations
+                    WHERE created_at > ?
+                    ORDER BY created_at ASC LIMIT ?
+                    ''', (since_timestamp, limit))
+                    rows = cursor.fetchall()
+                    return [{'id': r[0], 'cookie_id': r[1], 'chat_id': r[2], 'user_id': r[3],
+                             'item_id': r[4], 'role': r[5], 'content': r[6], 'intent': r[7],
+                             'created_at': r[8], 'sales_stage': None} for r in rows]
             except Exception as e:
                 logger.error(f"获取最近对话失败: {e}")
                 return []
+
+    # ==================== 售前/售后阶段事件 ====================
+
+    def save_stage_event(self, cookie_id: str, chat_id: str = None, user_id: str = None,
+                         item_id: str = None, sales_stage: str = 'unknown',
+                         confidence: float = 0.0, reason: str = None,
+                         source: str = 'system', message_text: str = None) -> bool:
+        """保存阶段事件（系统退款/付款/发货消息），用于后续消息的阶段上下文"""
+        with self.lock:
+            try:
+                cursor = self.conn.cursor()
+                cursor.execute('''
+                INSERT INTO sales_stage_events
+                (cookie_id, chat_id, user_id, item_id, sales_stage, confidence, reason, source, message_text)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ''', (cookie_id, chat_id, user_id, item_id, sales_stage,
+                      confidence, reason, source, (message_text or '')[:500] or None))
+                self.conn.commit()
+                return True
+            except Exception as e:
+                logger.debug(f"保存阶段事件失败（不影响主流程）: {e}")
+                return False
+
+    def get_latest_stage_event(self, cookie_id: str, chat_id: str,
+                               within_hours: int = 72) -> Optional[Dict]:
+        """获取最近阶段事件（默认 72 小时内）"""
+        if not cookie_id or not chat_id:
+            return None
+        with self.lock:
+            try:
+                cursor = self.conn.cursor()
+                cursor.execute('''
+                SELECT sales_stage, confidence, reason, source, created_at
+                FROM sales_stage_events
+                WHERE cookie_id = ? AND chat_id = ?
+                  AND created_at >= datetime('now', ?)
+                ORDER BY created_at DESC
+                LIMIT 1
+                ''', (cookie_id, chat_id, f'-{max(1, int(within_hours))} hours'))
+                row = cursor.fetchone()
+                if not row:
+                    return None
+                return {
+                    'sales_stage': row[0],
+                    'confidence': row[1],
+                    'reason': row[2],
+                    'source': row[3],
+                    'created_at': row[4],
+                }
+            except Exception as e:
+                logger.debug(f"读取阶段事件失败: {e}")
+                return None
+
+    # ==================== AI 调用可观测性 ====================
+
+    def add_ai_call_log(self, *, cookie_id: str = None, chat_id: str = None,
+                        item_id: str = None, purpose: str = 'reply',
+                        provider: str = None, model: str = None,
+                        base_url_host: str = None, sales_stage: str = None,
+                        finish_reason: str = None, latency_ms: int = 0,
+                        prompt_tokens: int = 0, completion_tokens: int = 0,
+                        reasoning_tokens: int = 0, attempts: int = 1,
+                        success: bool = True, fallback_used: bool = False,
+                        error_type: str = None, error_message: str = None) -> bool:
+        """写入一次 AI 调用日志（不含 prompt/密钥，避免泄露业务数据）"""
+        with self.lock:
+            try:
+                cursor = self.conn.cursor()
+                cursor.execute('''
+                INSERT INTO ai_call_logs
+                (cookie_id, chat_id, item_id, purpose, provider, model, base_url_host,
+                 sales_stage, finish_reason, latency_ms, prompt_tokens, completion_tokens,
+                 reasoning_tokens, attempts, success, fallback_used, error_type, error_message)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ''', (cookie_id, chat_id, item_id, purpose, provider, model, base_url_host,
+                      sales_stage, finish_reason, int(latency_ms or 0),
+                      int(prompt_tokens or 0), int(completion_tokens or 0),
+                      int(reasoning_tokens or 0), int(attempts or 1),
+                      1 if success else 0, 1 if fallback_used else 0,
+                      error_type, (error_message or '')[:500] or None))
+                self.conn.commit()
+                return True
+            except Exception as e:
+                logger.debug(f"写入 AI 调用日志失败: {e}")
+                return False
+
+    def get_ai_call_stats(self, cookie_id: str = None, days: int = 7) -> Dict:
+        """获取 AI 调用统计（成功/失败/空回复/延迟/token/错误类型）"""
+        window = f'-{max(1, int(days))} days'
+        base_cond = "created_at >= datetime('now', ?)"
+        params: List = [window]
+        if cookie_id:
+            base_cond += " AND cookie_id = ?"
+            params.append(cookie_id)
+        with self.lock:
+            try:
+                cursor = self.conn.cursor()
+                cursor.execute(f'''
+                SELECT COUNT(*),
+                       SUM(CASE WHEN success = 1 THEN 1 ELSE 0 END),
+                       SUM(CASE WHEN success = 0 THEN 1 ELSE 0 END),
+                       SUM(CASE WHEN success = 0 AND error_type IN ('empty_response', 'length', 'content_filtered') THEN 1 ELSE 0 END),
+                       AVG(latency_ms),
+                       AVG(prompt_tokens),
+                       AVG(completion_tokens),
+                       AVG(reasoning_tokens)
+                FROM ai_call_logs WHERE {base_cond}
+                ''', tuple(params))
+                row = cursor.fetchone() or (0, 0, 0, 0, 0, 0, 0, 0)
+                total = int(row[0] or 0)
+                success = int(row[1] or 0)
+                failure = int(row[2] or 0)
+                result = {
+                    'days': days,
+                    'total': total,
+                    'success': success,
+                    'failure': failure,
+                    'empty_responses': int(row[3] or 0),
+                    'success_rate': round(success / total, 4) if total else 0.0,
+                    'avg_latency_ms': int(row[4] or 0),
+                    'avg_prompt_tokens': int(row[5] or 0),
+                    'avg_completion_tokens': int(row[6] or 0),
+                    'avg_reasoning_tokens': int(row[7] or 0),
+                    'by_provider': {},
+                    'by_stage': {},
+                    'by_error': {},
+                }
+
+                cursor.execute(f'''
+                SELECT provider, COUNT(*) FROM ai_call_logs
+                WHERE {base_cond} GROUP BY provider ORDER BY COUNT(*) DESC
+                ''', tuple(params))
+                result['by_provider'] = {str(r[0] or 'unknown'): r[1] for r in cursor.fetchall()}
+
+                cursor.execute(f'''
+                SELECT COALESCE(sales_stage, 'unknown'), COUNT(*) FROM ai_call_logs
+                WHERE {base_cond} GROUP BY COALESCE(sales_stage, 'unknown') ORDER BY COUNT(*) DESC
+                ''', tuple(params))
+                result['by_stage'] = {str(r[0]): r[1] for r in cursor.fetchall()}
+
+                cursor.execute(f'''
+                SELECT COALESCE(error_type, 'unknown'), COUNT(*) FROM ai_call_logs
+                WHERE {base_cond} AND success = 0 GROUP BY COALESCE(error_type, 'unknown')
+                ORDER BY COUNT(*) DESC LIMIT 10
+                ''', tuple(params))
+                result['by_error'] = {str(r[0]): r[1] for r in cursor.fetchall()}
+                return result
+            except Exception as e:
+                logger.error(f"获取 AI 调用统计失败: {e}")
+                return {
+                    'days': days, 'total': 0, 'success': 0, 'failure': 0,
+                    'empty_responses': 0, 'success_rate': 0.0, 'avg_latency_ms': 0,
+                    'avg_prompt_tokens': 0, 'avg_completion_tokens': 0,
+                    'avg_reasoning_tokens': 0, 'by_provider': {}, 'by_stage': {}, 'by_error': {},
+                }
+
+    def get_recent_ai_call_failures(self, cookie_id: str = None, limit: int = 20) -> List[Dict]:
+        """获取最近 AI 调用失败记录"""
+        cond = "WHERE success = 0"
+        params: List = []
+        if cookie_id:
+            cond += " AND cookie_id = ?"
+            params.append(cookie_id)
+        params.append(max(1, int(limit)))
+        with self.lock:
+            try:
+                cursor = self.conn.cursor()
+                cursor.execute(f'''
+                SELECT cookie_id, chat_id, item_id, purpose, provider, model, sales_stage,
+                       finish_reason, error_type, error_message, latency_ms, created_at
+                FROM ai_call_logs {cond}
+                ORDER BY created_at DESC LIMIT ?
+                ''', tuple(params))
+                cols = ['cookie_id', 'chat_id', 'item_id', 'purpose', 'provider', 'model',
+                        'sales_stage', 'finish_reason', 'error_type', 'error_message',
+                        'latency_ms', 'created_at']
+                return [dict(zip(cols, row)) for row in cursor.fetchall()]
+            except Exception as e:
+                logger.debug(f"获取 AI 失败记录失败: {e}")
+                return []
+
+    # ==================== LLM 参数能力缓存 ====================
+
+    def get_llm_capability(self, provider_key: str) -> Optional[Dict]:
+        """读取某账号/模型的服务商参数能力缓存"""
+        if not provider_key:
+            return None
+        with self.lock:
+            try:
+                cursor = self.conn.cursor()
+                cursor.execute('''
+                SELECT param_mode, temperature_enabled, updated_at
+                FROM llm_capability_cache WHERE provider_key = ?
+                ''', (provider_key,))
+                row = cursor.fetchone()
+                if not row:
+                    return None
+                return {
+                    'param_mode': row[0],
+                    'temperature_enabled': bool(row[1]),
+                    'updated_at': row[2],
+                }
+            except Exception as e:
+                logger.debug(f"读取 LLM 能力缓存失败: {e}")
+                return None
+
+    def save_llm_capability(self, provider_key: str, cookie_id: str = None,
+                            base_url_host: str = None, model: str = None,
+                            param_mode: str = 'max_tokens',
+                            temperature_enabled: bool = True) -> bool:
+        """保存某账号/模型的服务商参数能力缓存"""
+        if not provider_key:
+            return False
+        with self.lock:
+            try:
+                cursor = self.conn.cursor()
+                cursor.execute('''
+                INSERT OR REPLACE INTO llm_capability_cache
+                (provider_key, cookie_id, base_url_host, model, param_mode,
+                 temperature_enabled, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+                ''', (provider_key, cookie_id, base_url_host, model, param_mode,
+                      1 if temperature_enabled else 0))
+                self.conn.commit()
+                return True
+            except Exception as e:
+                logger.debug(f"保存 LLM 能力缓存失败: {e}")
+                return False
 
     # 管理员密码现在统一使用用户表管理，不再需要单独的方法
 
@@ -6111,6 +6571,56 @@ class DBManager:
             except Exception as e:
                 logger.error(f"获取买家最新订单失败: {e}")
                 return None
+
+    def get_order_signals(self, cookie_id: str, buyer_id: str) -> Dict:
+        """查询买家的订单信号，用于售前/售后判定。
+
+        业务口径：只要该买家存在已付款订单，就按售后处理；
+        退款/关闭订单比普通售后更具体，优先判定退款阶段。
+        """
+        result = {
+            'has_paid_order': False,
+            'has_refund_order': False,
+            'latest_status': None,
+            'order_count': 0,
+            'latest_item_id': None,
+        }
+        if not cookie_id or not buyer_id:
+            return result
+        with self.lock:
+            try:
+                cursor = self.conn.cursor()
+                cursor.execute('''
+                SELECT order_status, item_id,
+                       CASE WHEN updated_at >= datetime('now', ?) THEN 1 ELSE 0 END
+                FROM orders
+                WHERE cookie_id = ? AND buyer_id = ?
+                ORDER BY updated_at DESC, created_at DESC
+                LIMIT 20
+                ''', (f'-{REFUND_ORDER_SIGNAL_DAYS} days', cookie_id, buyer_id))
+                rows = cursor.fetchall()
+                if not rows:
+                    return result
+
+                result['order_count'] = len(rows)
+                result['latest_status'] = rows[0][0]
+                result['latest_item_id'] = rows[0][1]
+
+                # 退款信号以“最近一笔订单 + 最近 30 天”为准：
+                # 旧的已退款/关闭订单不应让买家永久处于退款阶段。
+                # 已付款信号则按“任一已付款订单”判断，符合用户确认的售后最高优先口径。
+                latest_status = str(rows[0][0] or '').strip().lower()
+                result['has_refund_order'] = (
+                    latest_status in REFUND_ORDER_STATUSES and bool(rows[0][2])
+                )
+                for row in rows:
+                    normalized = str(row[0] or '').strip().lower()
+                    if normalized in PAID_ORDER_STATUSES:
+                        result['has_paid_order'] = True
+                return result
+            except Exception as e:
+                logger.error(f"查询买家订单信号失败: {e}")
+                return result
 
     def get_order_by_id(self, order_id: str):
         """根据订单ID获取订单信息"""

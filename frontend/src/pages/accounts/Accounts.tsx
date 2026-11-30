@@ -82,6 +82,12 @@ export function Accounts() {
   const [aiVisionBaseUrl, setAiVisionBaseUrl] = useState('')
   const [aiVisionModelName, setAiVisionModelName] = useState('')
   const [testingVisionAI, setTestingVisionAI] = useState(false)
+  // 高可用与兼容配置（账号级别）
+  const [aiBackupModelName, setAiBackupModelName] = useState('')
+  const [aiBackupApiKey, setAiBackupApiKey] = useState('')
+  const [aiBackupBaseUrl, setAiBackupBaseUrl] = useState('')
+  const [aiExtraBodyJson, setAiExtraBodyJson] = useState('')
+  const [aiFallbackReply, setAiFallbackReply] = useState('')
 
   const loadAccounts = async () => {
     if (!_hasHydrated || !isAuthenticated || !token) return
@@ -496,12 +502,9 @@ export function Accounts() {
   const handleToggleAI = async (account: AccountWithKeywordCount) => {
     const newEnabled = !account.aiEnabled
     try {
-      // 先获取当前完整设置，避免覆盖其他字段（如custom_prompts）
-      const currentSettings = await getAIReplySettings(account.id)
-
-      // 只更新enabled字段，保留其他所有设置
+      // 只发送开关字段。后端支持部分更新；
+      // 不能把 GET 返回的“系统默认值”一起写回账号行，否则会把全局模型/Key 固化到账号级。
       await updateAIReplySettings(account.id, {
-        ...currentSettings,
         enabled: newEnabled,
         ai_enabled: newEnabled  // 兼容两种字段名
       })
@@ -520,6 +523,12 @@ export function Accounts() {
     setAiSettingsAccount(account)
     setActiveModal('ai-settings')
     setAiSettingsLoading(true)
+    // 先清空高级配置，避免切换到其他账号时残留上一个账号的 Key/模型
+    setAiBackupModelName('')
+    setAiBackupApiKey('')
+    setAiBackupBaseUrl('')
+    setAiExtraBodyJson('')
+    setAiFallbackReply('')
     try {
       const settings = await getAIReplySettings(account.id)
       setAiEnabled(settings.ai_enabled ?? settings.enabled ?? false)
@@ -535,6 +544,12 @@ export function Accounts() {
       setAiVisionApiKey(settings.vision_api_key ?? '')
       setAiVisionBaseUrl(settings.vision_base_url ?? '')
       setAiVisionModelName(settings.vision_model_name ?? '')
+      // 高可用与兼容配置
+      setAiBackupModelName(settings.backup_model_name ?? '')
+      setAiBackupApiKey(settings.backup_api_key ?? '')
+      setAiBackupBaseUrl(settings.backup_base_url ?? '')
+      setAiExtraBodyJson(settings.extra_body_json ?? '')
+      setAiFallbackReply(settings.fallback_reply ?? '')
     } catch {
       addToast({ type: 'error', message: '加载AI设置失败' })
     } finally {
@@ -561,6 +576,12 @@ export function Accounts() {
         vision_api_key: aiVisionApiKey || undefined,
         vision_base_url: aiVisionBaseUrl || undefined,
         vision_model_name: aiVisionModelName || undefined,
+        // 高可用与兼容配置（空字符串表示清除）
+        backup_model_name: aiBackupModelName,
+        backup_api_key: aiBackupApiKey,
+        backup_base_url: aiBackupBaseUrl,
+        extra_body_json: aiExtraBodyJson,
+        fallback_reply: aiFallbackReply,
       })
       // 更新本地状态
       setAccounts(prev => prev.map(a =>
@@ -1360,6 +1381,66 @@ export function Accounts() {
                         >
                           {testingVisionAI ? '测试中...' : '测试视觉模型连接'}
                         </button>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* 高可用与兼容配置 */}
+                  <div className="border-t border-slate-200 dark:border-slate-700 pt-4 mt-2">
+                    <h3 className="text-sm font-medium text-slate-700 dark:text-slate-300 mb-3">高可用与兼容配置（可选）</h3>
+                    <div className="space-y-3">
+                      <p className="text-xs text-slate-500 dark:text-slate-400">
+                        主模型失败时自动切换备用模型；额外参数用于服务商的特殊字段。
+                      </p>
+                      <div className="input-group">
+                        <label className="input-label text-xs">备用模型名称</label>
+                        <input
+                          type="text"
+                          value={aiBackupModelName}
+                          onChange={(e) => setAiBackupModelName(e.target.value)}
+                          className="input-ios text-xs"
+                          placeholder="例如: qwen-plus"
+                        />
+                      </div>
+                      <div className="input-group">
+                        <label className="input-label text-xs">备用 API Base URL</label>
+                        <input
+                          type="text"
+                          value={aiBackupBaseUrl}
+                          onChange={(e) => setAiBackupBaseUrl(e.target.value)}
+                          className="input-ios font-mono text-xs"
+                          placeholder="留空沿用主模型地址"
+                        />
+                      </div>
+                      <div className="input-group">
+                        <label className="input-label text-xs">备用 API Key</label>
+                        <input
+                          type="password"
+                          value={aiBackupApiKey}
+                          onChange={(e) => setAiBackupApiKey(e.target.value)}
+                          className="input-ios font-mono text-xs"
+                          placeholder="留空沿用主模型 Key"
+                        />
+                      </div>
+                      <div className="input-group">
+                        <label className="input-label text-xs">额外参数 JSON</label>
+                        <textarea
+                          value={aiExtraBodyJson}
+                          onChange={(e) => setAiExtraBodyJson(e.target.value)}
+                          className="input-ios font-mono text-xs"
+                          rows={2}
+                          placeholder='例如: {"top_p": 0.9}'
+                        />
+                      </div>
+                      <div className="input-group">
+                        <label className="input-label text-xs">AI 失败兜底话术</label>
+                        <input
+                          type="text"
+                          value={aiFallbackReply}
+                          onChange={(e) => setAiFallbackReply(e.target.value)}
+                          className="input-ios text-xs"
+                          placeholder="例如: 亲，稍等我确认一下，马上回复您～"
+                        />
                       </div>
                     </div>
                   </div>

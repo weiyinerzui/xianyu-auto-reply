@@ -534,6 +534,8 @@ fix_*.py
 test_*.py
 check_*.py
 debug_*.py
+# 测试目录中的用例需要提交
+!tests/test_*.py
 
 # 数据导出文件（避免提交用户数据）
 export_*.xlsx

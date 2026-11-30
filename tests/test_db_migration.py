@@ -1,0 +1,166 @@
+"""数据库迁移与阶段过滤测试。"""
+
+import sqlite3
+
+from db_manager import DBManager
+
+
+def _columns(db_path, table):
+    conn = sqlite3.connect(db_path)
+    try:
+        return {row[1] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+    finally:
+        conn.close()
+
+
+def test_ai_phase2_migration_adds_columns_and_tables(tmp_path):
+    db_path = tmp_path / "migration.db"
+    manager = DBManager(db_path=str(db_path))
+    try:
+        assert "sales_stage" in _columns(db_path, "ai_conversations")
+        assert "sales_stage" in _columns(db_path, "agent_lessons")
+        assert "backup_model_name" in _columns(db_path, "ai_reply_settings")
+        assert "fallback_reply" in _columns(db_path, "ai_reply_settings")
+        assert "sales_stage" in _columns(db_path, "auto_reply_message_logs")
+
+        conn = sqlite3.connect(db_path)
+        try:
+            tables = {
+                row[0]
+                for row in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                ).fetchall()
+            }
+        finally:
+            conn.close()
+        assert {"ai_call_logs", "llm_capability_cache", "sales_stage_events"} <= tables
+    finally:
+        manager.close()
+
+
+def test_active_lessons_stage_filter(tmp_path):
+    db_path = tmp_path / "lessons.db"
+    manager = DBManager(db_path=str(db_path))
+    try:
+        assert manager.add_lesson(
+            "cookie-1", "item-1", "强调性价比，引导下单", "reply_strategy", "[]",
+            sales_stage="pre_sale",
+        )
+        assert manager.add_lesson(
+            "cookie-1", "item-1", "先安抚，再说明退款流程", "reply_strategy", "[]",
+            sales_stage="post_sale",
+        )
+        assert manager.add_lesson(
+            "cookie-1", "item-1", "发货后告知物流单号", "reply_strategy", "[]",
+        )
+
+        pre_sale_lessons = manager.get_active_lessons(
+            "cookie-1", "item-1", limit=5, sales_stage="pre_sale"
+        )
+        texts = [lesson["lesson_text"] for lesson in pre_sale_lessons]
+        assert "强调性价比，引导下单" in texts
+        assert "先安抚，再说明退款流程" not in texts
+        assert "发货后告知物流单号" not in texts
+    finally:
+        manager.close()
+
+
+def test_recent_conversations_include_sales_stage(tmp_path):
+    db_path = tmp_path / "conversations.db"
+    manager = DBManager(db_path=str(db_path))
+    try:
+        with manager.lock:
+            manager.conn.execute(
+                """
+                INSERT INTO ai_conversations
+                (cookie_id, chat_id, user_id, item_id, role, content, intent, sales_stage)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                ("cookie-1", "chat-1", "buyer-1", "item-1", "user", "能便宜点吗", "price", "pre_sale"),
+            )
+            manager.conn.commit()
+
+        conversations = manager.get_recent_conversations("1970-01-01 00:00:00")
+        assert conversations[-1]["sales_stage"] == "pre_sale"
+    finally:
+        manager.close()
+
+
+def test_order_signals_use_latest_order_for_refund(tmp_path):
+    db_path = tmp_path / "orders.db"
+    manager = DBManager(db_path=str(db_path))
+    try:
+        with manager.lock:
+            cursor = manager.conn.cursor()
+            # 旧的已退款订单
+            cursor.execute(
+                """
+                INSERT INTO orders
+                (order_id, item_id, buyer_id, order_status, cookie_id, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, datetime('now', '-2 days'), datetime('now', '-2 days'))
+                """,
+                ("order-old", "item-1", "buyer-1", "交易关闭", "cookie-1"),
+            )
+            # 新的已付款订单：不应再被旧退款订单拖入退款阶段
+            cursor.execute(
+                """
+                INSERT INTO orders
+                (order_id, item_id, buyer_id, order_status, cookie_id, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, datetime('now'), datetime('now'))
+                """,
+                ("order-new", "item-2", "buyer-1", "待发货", "cookie-1"),
+            )
+            manager.conn.commit()
+
+        signals = manager.get_order_signals("cookie-1", "buyer-1")
+        assert signals["has_paid_order"] is True
+        assert signals["has_refund_order"] is False
+        assert signals["latest_status"] == "待发货"
+    finally:
+        manager.close()
+
+
+def test_order_signals_ignore_stale_refund_status(tmp_path):
+    db_path = tmp_path / "stale_orders.db"
+    manager = DBManager(db_path=str(db_path))
+    try:
+        with manager.lock:
+            manager.conn.execute(
+                """
+                INSERT INTO orders
+                (order_id, item_id, buyer_id, order_status, cookie_id, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, datetime('now', '-60 days'), datetime('now', '-60 days'))
+                """,
+                ("order-old-refund", "item-1", "buyer-1", "交易关闭", "cookie-1"),
+            )
+            manager.conn.commit()
+
+        signals = manager.get_order_signals("cookie-1", "buyer-1")
+        assert signals["has_refund_order"] is False
+        assert signals["has_paid_order"] is False
+    finally:
+        manager.close()
+
+
+def test_ai_reply_settings_roundtrip_new_fields(tmp_path):
+    db_path = tmp_path / "settings.db"
+    manager = DBManager(db_path=str(db_path))
+    try:
+        assert manager.save_ai_reply_settings("cookie-1", {
+            "ai_enabled": True,
+            "model_name": "qwen-plus",
+            "api_key": "key",
+            "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+            "backup_model_name": "backup-model",
+            "backup_api_key": "backup-key",
+            "backup_base_url": "https://backup.example.com/v1",
+            "extra_body_json": '{"top_p": 0.9}',
+            "fallback_reply": "稍等，我确认一下",
+        })
+        settings = manager.get_ai_reply_settings("cookie-1")
+        assert settings["model_name"] == "qwen-plus"
+        assert settings["backup_model_name"] == "backup-model"
+        assert settings["extra_body_json"] == '{"top_p": 0.9}'
+        assert settings["fallback_reply"] == "稍等，我确认一下"
+    finally:
+        manager.close()

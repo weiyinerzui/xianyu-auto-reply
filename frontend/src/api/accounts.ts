@@ -159,6 +159,12 @@ export interface AIReplySettings {
   vision_model_name?: string
   vision_api_key?: string
   vision_base_url?: string
+  // 高可用与兼容配置（账号级）
+  backup_model_name?: string
+  backup_api_key?: string
+  backup_base_url?: string
+  extra_body_json?: string
+  fallback_reply?: string
   // 兼容旧字段（前端内部使用）
   enabled?: boolean
 }
@@ -198,6 +204,22 @@ export const updateAIReplySettings = (cookieId: string, settings: Partial<AIRepl
   }
   if (settings.vision_base_url !== undefined) {
     payload.vision_base_url = settings.vision_base_url
+  }
+  // 高可用与兼容配置
+  if (settings.backup_model_name !== undefined) {
+    payload.backup_model_name = settings.backup_model_name
+  }
+  if (settings.backup_api_key !== undefined) {
+    payload.backup_api_key = settings.backup_api_key
+  }
+  if (settings.backup_base_url !== undefined) {
+    payload.backup_base_url = settings.backup_base_url
+  }
+  if (settings.extra_body_json !== undefined) {
+    payload.extra_body_json = settings.extra_body_json
+  }
+  if (settings.fallback_reply !== undefined) {
+    payload.fallback_reply = settings.fallback_reply
   }
 
   return put(`/ai-reply-settings/${cookieId}`, payload)

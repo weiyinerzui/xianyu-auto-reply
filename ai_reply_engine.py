@@ -9,17 +9,16 @@ AI回复引擎模块
 - 遵照指示，未修复 P0-1 (议价竞争条件)
 """
 
-import os
 import json
 import time
 import asyncio
 import sqlite3
-import requests  # 确保已导入
 import threading
 from typing import List, Dict, Optional
 from loguru import logger
-from openai import OpenAI
 from db_manager import db_manager
+from utils import llm_compat
+from utils import sales_stage as sales_stage_utils
 
 
 class AIReplyEngine:
@@ -101,250 +100,40 @@ class AIReplyEngine:
 - 敷衍回复（如"嗯"、"好的"单独回复）'''
         }
     
-    def _create_openai_client(self, cookie_id: str) -> Optional[OpenAI]:
-        """
-        (原 get_client) 创建指定账号的OpenAI客户端
-        修复 P0-2: 移除了缓存逻辑，以支持多进程无状态部署
-        """
-        settings = db_manager.get_ai_reply_settings(cookie_id)
-        if not settings['ai_enabled'] or not settings['api_key']:
-            return None
-        
-        try:
-            logger.info(f"创建新的OpenAI客户端实例 {cookie_id}: base_url={settings['base_url']}, api_key={'***' + settings['api_key'][-4:] if settings['api_key'] else 'None'}")
-            client = OpenAI(
-                api_key=settings['api_key'].strip(),
-                base_url=settings['base_url'].strip()
-            )
-            logger.info(f"为账号 {cookie_id} 创建OpenAI客户端成功，实际base_url: {client.base_url}")
-            return client
-        except Exception as e:
-            logger.error(f"创建OpenAI客户端失败 {cookie_id}: {e}")
-            return None
-
-    def _is_dashscope_api(self, settings: dict) -> bool:
-        """判断是否为DashScope API - 只有选择自定义模型时才使用"""
-        model_name = settings.get('model_name', '')
-        base_url = settings.get('base_url', '')
-
-        is_custom_model = model_name.lower() in ['custom', '自定义', 'dashscope', 'qwen-custom']
-        is_dashscope_url = 'dashscope.aliyuncs.com' in base_url
-
-        logger.info(f"API类型判断: model_name={model_name}, is_custom_model={is_custom_model}, is_dashscope_url={is_dashscope_url}")
-
-        return is_custom_model and is_dashscope_url
-
-    def _is_gemini_api(self, settings: dict) -> bool:
-        """判断是否为Gemini原生API（仅当模型名含gemini且使用Google官方地址时）
-        
-        如果用户配置了第三方代理URL（如七牛云 api.qnaigc.com），
-        即使模型名含 gemini，也应走 OpenAI 兼容路径，而非 Google 原生 API。
-        """
-        model_name = settings.get('model_name', '').lower()
-        if 'gemini' not in model_name:
-            return False
-        
-        # 检查 base_url 是否指向 Google 官方 API
-        base_url = settings.get('base_url', '').lower().strip()
-        google_official_hosts = [
-            'generativelanguage.googleapis.com',
-            'aiplatform.googleapis.com',
-        ]
-        
-        # base_url 为空或包含 Google 官方域名时，才使用 Gemini 原生 API
-        if not base_url:
-            return True
-        
-        is_google = any(host in base_url for host in google_official_hosts)
-        if not is_google:
-            logger.info(f"模型名含gemini但base_url为第三方代理({base_url})，将使用OpenAI兼容API")
-        return is_google
-
-    def _call_dashscope_api(self, settings: dict, messages: list, max_tokens: int = 100, temperature: float = 0.7) -> str:
-        """调用DashScope API"""
-        base_url = settings['base_url']
-        if '/apps/' in base_url:
-            app_id = base_url.split('/apps/')[-1].split('/')[0]
-        else:
-            raise ValueError("DashScope API URL中未找到app_id")
-
-        url = f"https://dashscope.aliyuncs.com/api/v1/apps/{app_id}/completion"
-
-        system_content = ""
-        user_content = ""
-        for msg in messages:
-            if msg['role'] == 'system':
-                system_content = msg['content']
-            elif msg['role'] == 'user':
-                user_content = msg['content'] # 假设 user prompt 已在 generate_reply 中构建好
-
-        if system_content and user_content:
-            prompt = f"{system_content}\n\n用户问题：{user_content}\n\n请直接回答用户的问题："
-        elif user_content:
-            prompt = user_content
-        else:
-            prompt = "\n".join([f"{msg['role']}: {msg['content']}" for msg in messages])
-
-        data = {
-            "input": {"prompt": prompt},
-            "parameters": {"max_tokens": max_tokens, "temperature": temperature},
-            "debug": {}
-        }
-        headers = {
-            "Authorization": f"Bearer {settings['api_key']}",
-            "Content-Type": "application/json"
-        }
-
-        logger.info(f"DashScope API请求: {url}")
-        logger.info(f"发送的prompt: {prompt[:100]}...") # 避免 prompt 过长
-        logger.debug(f"请求数据: {json.dumps(data, ensure_ascii=False)}")
-
-        response = requests.post(url, headers=headers, json=data, timeout=30)
-
-        if response.status_code != 200:
-            logger.error(f"DashScope API请求失败: {response.status_code} - {response.text}")
-            raise Exception(f"DashScope API请求失败: {response.status_code} - {response.text}")
-
-        result = response.json()
-        logger.debug(f"DashScope API响应: {json.dumps(result, ensure_ascii=False)}")
-
-        if 'output' in result and 'text' in result['output']:
-            return result['output']['text'].strip()
-        else:
-            raise Exception(f"DashScope API响应格式错误: {result}")
-
-    def _call_gemini_api(self, settings: dict, messages: list, max_tokens: int = 100, temperature: float = 0.7) -> str:
-        """
-        调用Google Gemini REST API (v1beta)
-        """
-        api_key = settings['api_key']
-        model_name = settings['model_name'] 
-        
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={api_key}"
-
-        headers = {"Content-Type": "application/json"}
-
-        # --- 转换消息格式 (修复 P1-3: 增强健壮性) ---
-        system_instruction = ""
-        user_content_parts = []
-
-        # 遍历消息，找到 system 和所有的 user parts
-        for msg in messages:
-            if msg['role'] == 'system':
-                system_instruction = msg['content']
-            elif msg['role'] == 'user':
-                # 我们只关心 user content
-                user_content_parts.append(msg['content'])
-        
-        # 将所有 user parts 合并为最后的 user_content
-        # 在我们的使用场景中 (generate_reply)，只会有一个 user part，但这样更安全
-        user_content = "\n".join(user_content_parts)
-
-        if not user_content:
-            logger.warning(f"Gemini API 调用: 未在消息中找到 'user' 角色内容。Messages: {messages}")
-            raise ValueError("未在消息中找到用户内容 (user content)")
-        # --- 消息格式转换结束 ---
-
-        payload = {
-            "contents": [
-                {
-                    "role": "user",
-                    "parts": [{"text": user_content}]
-                }
-            ],
-            "generationConfig": {
-                "temperature": temperature,
-                "maxOutputTokens": max_tokens
-            }
-        }
-        
-        if system_instruction:
-            payload["systemInstruction"] = {
-                "parts": [{"text": system_instruction}]
-            }
-
-        logger.info(f"Calling Gemini REST API: {url.split('?')[0]}")
-        logger.debug(f"Gemini Payload: {json.dumps(payload, ensure_ascii=False)}")
-        
-        response = requests.post(url, headers=headers, json=payload, timeout=30)
-
-        if response.status_code != 200:
-            logger.error(f"Gemini API 请求失败: {response.status_code} - {response.text}")
-            raise Exception(f"Gemini API 请求失败: {response.status_code} - {response.text}")
-            
-        result = response.json()
-        logger.debug(f"Gemini API 响应: {json.dumps(result, ensure_ascii=False)}")
-
-        try:
-            reply_text = result['candidates'][0]['content']['parts'][0]['text']
-            return reply_text.strip()
-        except (KeyError, IndexError, TypeError) as e:
-            logger.error(f"Gemini API 响应格式错误: {result} - {e}")
-            raise Exception(f"Gemini API 响应格式错误: {result}")
-
-    def _call_openai_api(self, client: OpenAI, settings: dict, messages: list, max_tokens: int = 100, temperature: float = 0.7, image_urls: list = None) -> str:
-        """调用OpenAI兼容API（支持多模态图片）"""
-        import os
-        try:
-            if image_urls:
-                # ===== 有图片：切换到视觉模型 =====
-                # 优先使用 settings 中的账号级视觉模型配置
-                vision_settings = settings or {}
-                vision_api_key = vision_settings.get('vision_api_key') or os.getenv("QNAIGC_API_KEY", "")
-                vision_base_url = vision_settings.get('vision_base_url') or os.getenv("QNAIGC_BASE_URL", "https://api.qnaigc.com/v1")
-                vision_model = vision_settings.get('vision_model_name') or os.getenv("QNAIGC_VISION_MODEL", "google/gemini-3.5-flash")
-
-                if not vision_api_key:
-                    logger.warning("有图片但未配置视觉模型 API Key，降级到文本模型（不传图片）")
-                    # 降级：用原配置的文本模型，不传图片
-                    logger.info(f"调用OpenAI API: model={settings['model_name']}, base_url={settings.get('base_url', 'default')}")
-                    response = client.chat.completions.create(
-                        model=settings['model_name'],
-                        messages=messages,
-                        max_tokens=100,  # 降级到文本模型，100足够
-                        temperature=temperature
-                    )
-                    return response.choices[0].message.content.strip()
-
-                # 构建多模态 messages：把最后一条 user 消息的 content 改为多模态格式
-                multimodal_messages = []
-                for msg in messages:
-                    if msg.get('role') == 'user' and isinstance(msg.get('content'), str):
-                        content = [{"type": "text", "text": msg['content']}]
-                        for url in image_urls:
-                            content.append({"type": "image_url", "image_url": {"url": url}})
-                        multimodal_messages.append({"role": msg['role'], "content": content})
-                    else:
-                        multimodal_messages.append(msg)
-
-                # 创建 vision client，用视觉模型配置
-                vision_client = OpenAI(api_key=vision_api_key, base_url=vision_base_url)
-                logger.info(f"调用视觉模型: model={vision_model}, base_url={vision_base_url}, image_count={len(image_urls)}")
-                response = vision_client.chat.completions.create(
-                    model=vision_model,
-                    messages=multimodal_messages,
-                    max_tokens=max_tokens,  # 视觉模型：调用方传入1500（Thinking模型需要更多token）
-                    temperature=temperature,
-                    timeout=25  # 视觉模型需要更长超时
-                )
-                return response.choices[0].message.content.strip()
-            else:
-                # ===== 无图片：用原配置（火山方舟 deepseek-3.2 等）=====
-                logger.info(f"调用OpenAI API: model={settings['model_name']}, base_url={settings.get('base_url', 'default')}")
-                response = client.chat.completions.create(
-                    model=settings['model_name'],
-                    messages=messages,
-                    max_tokens=max_tokens,
-                    temperature=temperature
-                )
-                return response.choices[0].message.content.strip()
-        except Exception as e:
-            logger.error(f"OpenAI API调用失败: {e}")
-            # 如果有详细的错误信息，打印出来
-            if hasattr(e, 'response'):
-                logger.error(f"响应状态码: {getattr(e.response, 'status_code', 'unknown')}")
-                logger.error(f"响应内容: {getattr(e.response, 'text', 'unknown')}")
-            raise
+    def _call_llm(self, settings: dict, messages: list, *, cookie_id: str,
+                  chat_id: str, item_id: str, sales_stage: str,
+                  image_urls: list = None, purpose: str = 'reply',
+                  max_tokens: int = 500, temperature: float = 0.7):
+        """统一调用兼容层，自动处理多服务商参数差异、空回复和备用模型。"""
+        use_vision = bool(image_urls)
+        config = llm_compat.config_from_settings(
+            settings,
+            cookie_id=cookie_id,
+            use_vision=use_vision,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            purpose=purpose,
+        )
+        fallback_config = llm_compat.build_fallback_config(
+            settings,
+            cookie_id=cookie_id,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            purpose=purpose,
+        )
+        return llm_compat.chat_completion(
+            config,
+            messages,
+            image_urls=image_urls,
+            fallback_config=fallback_config,
+            trace={
+                'cookie_id': cookie_id,
+                'chat_id': chat_id,
+                'item_id': item_id,
+                'sales_stage': sales_stage,
+                'purpose': purpose,
+            },
+        )
 
     def is_ai_enabled(self, cookie_id: str) -> bool:
         """检查指定账号是否启用AI回复"""
@@ -377,12 +166,16 @@ class AIReplyEngine:
                 logger.debug(f"本地意图检测: price ({message})")
                 return 'price'
 
-            # 技术相关关键词
-            tech_keywords = ['怎么用', '参数', '坏了', '故障', '设置', '说明书', '功能', '用法', '教程', '驱动']
+            # 技术/售后相关关键词
+            tech_keywords = [
+                '怎么用', '参数', '坏了', '故障', '设置', '说明书', '功能', '用法', '教程', '驱动',
+                '退款', '退货', '售后', '投诉', '没到账', '未到账', '用不了', '不能用',
+                '怎么退', '退订', '取消订单', '申请退款', '补发', '换货', '维修', '保修',
+            ]
             if any(kw in msg_lower for kw in tech_keywords):
                 logger.debug(f"本地意图检测: tech ({message})")
                 return 'tech'
-            
+
             logger.debug(f"本地意图检测: default ({message})")
             return 'default'
         
@@ -421,14 +214,46 @@ class AIReplyEngine:
         """生成AI回复"""
         if not self.is_ai_enabled(cookie_id):
             return None
-        
+
+        intent = 'default'
+        stage_result = None
+        fallback_reply = ''
+
         try:
             # 先检测意图（用于后续保存）
             intent = self.detect_intent(message, cookie_id)
             logger.info(f"检测到意图: {intent} (账号: {cookie_id})")
-            
+
+            # 售前/售后阶段判定：订单信号最高优先（已付款=售后）
+            try:
+                order_signals = db_manager.get_order_signals(cookie_id, user_id)
+                recent_event = db_manager.get_latest_stage_event(cookie_id, chat_id)
+                stage_result = sales_stage_utils.classify_sales_stage(
+                    message,
+                    has_paid_order=bool(order_signals.get('has_paid_order')),
+                    has_refund_order=bool(order_signals.get('has_refund_order')),
+                    recent_event_stage=(recent_event or {}).get('sales_stage'),
+                    item_id=item_id,
+                )
+            except Exception as stage_err:
+                logger.debug(f"销售阶段判定失败（按 unknown 处理）: {stage_err}")
+                stage_result = sales_stage_utils.SalesStageResult(
+                    stage=sales_stage_utils.UNKNOWN,
+                    confidence=0.0,
+                    reason='阶段判定异常',
+                )
+            logger.info(
+                f"销售阶段: {stage_result.stage} ({stage_result.confidence:.0%}) "
+                f"依据: {stage_result.reason} (账号: {cookie_id})"
+            )
+
             # 在锁外先保存用户消息到数据库，让所有消息都能立即保存
-            message_created_at = self.save_conversation(chat_id, cookie_id, user_id, item_id, "user", message, intent)
+            message_created_at = self.save_conversation(
+                chat_id, cookie_id, user_id, item_id, "user", message, intent,
+                sales_stage=stage_result.stage,
+                stage_confidence=stage_result.confidence,
+                stage_reason=stage_result.reason,
+            )
             
             # 如果调用方已经实现了去抖（debounce），可以通过 skip_wait=True 跳过内部等待
             if not skip_wait:
@@ -461,6 +286,17 @@ class AIReplyEngine:
                 
                 # 1. 获取AI回复设置
                 settings = db_manager.get_ai_reply_settings(cookie_id)
+                fallback_reply = str(settings.get('fallback_reply') or '').strip()
+
+                # 视觉配置缺失时降级为纯文本回复，避免把图片发给不支持视觉的主模型。
+                if image_urls:
+                    vision_key = str(settings.get('vision_api_key') or '').strip()
+                    vision_base_url = str(settings.get('vision_base_url') or '').strip()
+                    if not vision_key and not llm_compat.is_local_base_url(vision_base_url):
+                        logger.warning(
+                            f"有图片但未配置视觉模型 API Key，本次降级为纯文本回复 (账号: {cookie_id})"
+                        )
+                        image_urls = None
 
                 # 3. 获取对话历史
                 context = self.get_conversation_context(chat_id, cookie_id)
@@ -468,8 +304,8 @@ class AIReplyEngine:
                 # 4. 获取议价次数
                 bargain_count = self.get_bargain_count(chat_id, cookie_id)
 
-                # 5. 检查议价轮数限制 (P0-1 竞争条件风险点 - 遵照指示未修改)
-                if intent == "price":
+                # 5. 检查议价轮数限制（仅售前生效；售后/退款阶段不能再按议价话术拒绝）
+                if intent == "price" and stage_result.stage == sales_stage_utils.PRE_SALE:
                     max_bargain_rounds = settings.get('max_bargain_rounds', 3)
                     if bargain_count >= max_bargain_rounds:
                         logger.info(f"议价次数已达上限 ({bargain_count}/{max_bargain_rounds})，拒绝继续议价")
@@ -492,7 +328,20 @@ class AIReplyEngine:
                         # 非JSON格式（用户直接填了纯文本），作为额外要求追加到默认提示词末尾
                         logger.info(f"custom_prompts 非JSON格式，作为额外要求追加: {settings['custom_prompts'][:50]}...")
                         custom_prompts_extra = settings['custom_prompts'].strip()
-                system_prompt = custom_prompts.get(intent, self.default_prompts[intent])
+                # 支持按阶段自定义提示词（pre_sale / post_sale / refund），
+                # 未配置时使用意图提示词 + 阶段规则叠加。
+                # 用户配置的 JSON 值不保证是字符串，非字符串按未配置处理，避免后续 .strip() 报错。
+                stage_custom_prompt = custom_prompts.get(stage_result.stage)
+                intent_custom_prompt = custom_prompts.get(intent)
+                if isinstance(stage_custom_prompt, str) and stage_custom_prompt.strip():
+                    base_prompt = stage_custom_prompt
+                elif isinstance(intent_custom_prompt, str) and intent_custom_prompt.strip():
+                    base_prompt = intent_custom_prompt
+                else:
+                    base_prompt = self.default_prompts.get(intent) or self.default_prompts['default']
+                system_prompt = sales_stage_utils.apply_stage_to_prompt(
+                    base_prompt, stage_result.stage
+                )
                 if custom_prompts_extra:
                     system_prompt += f'\n\n【额外要求】\n{custom_prompts_extra}'
 
@@ -508,11 +357,13 @@ class AIReplyEngine:
                     logger.debug(f"已注入知识库，长度: {len(knowledge_base)} 字符")
 
                 # 🔧 记忆系统 — 商品级隔离 + 客户类型判断 + 策略注入
+                # 商品ID无法识别（auto_ 占位）时，不写入/读取商品级记忆，避免污染商品库。
+                memory_item_id = None if sales_stage_utils.is_placeholder_item_id(item_id) else item_id
                 memory_context = ""
                 customer_type = None
                 try:
                     # 1. 获取商品级画像（优先），降级到跨商品通用画像
-                    customer_profile = db_manager.get_customer_profile(cookie_id, user_id, item_id)
+                    customer_profile = db_manager.get_customer_profile(cookie_id, user_id, memory_item_id)
                     if not customer_profile:
                         customer_profile = db_manager.get_customer_profile_any_item(cookie_id, user_id)
 
@@ -534,12 +385,18 @@ class AIReplyEngine:
                             if customer_profile and customer_profile.get('communication_strategy'):
                                 memory_context += f"\n【个性化策略】{customer_profile['communication_strategy']}"
 
-                    # 3. 注入经验（优先同类型 + 同商品经验）
-                    lessons = db_manager.get_active_lessons(cookie_id, item_id, limit=3, customer_type=customer_type)
+                    # 3. 注入经验（优先同类型 + 同商品经验；按当前阶段过滤）
+                    lessons = db_manager.get_active_lessons(
+                        cookie_id, memory_item_id, limit=3,
+                        customer_type=customer_type,
+                        sales_stage=stage_result.stage,
+                    )
                     if lessons:
                         lessons_text = "\n".join([f"- {l['lesson_text']}" for l in lessons])
                         memory_context += f"\n【回复经验】\n{lessons_text}"
-                        logger.debug(f"已注入{len(lessons)}条经验（客户类型: {customer_type}）")
+                        logger.debug(
+                            f"已注入{len(lessons)}条经验（客户类型: {customer_type}, 阶段: {stage_result.stage}）"
+                        )
 
                     # 4. 实时客户类型判断指引（注入到 system_prompt 层面更合适，但这里追加到 memory_context）
                     low_confidence = not customer_type or (customer_profile and customer_profile.get('type_confidence', 0) < 0.5)
@@ -586,6 +443,8 @@ class AIReplyEngine:
 
                 user_prompt = f"""商品信息：
 {item_desc}
+
+{sales_stage_utils.build_user_stage_line(stage_result)}
 {memory_context}
 对话历史：
 {context_str}
@@ -600,50 +459,80 @@ class AIReplyEngine:
 
 请根据以上信息生成回复："""
 
-                # 10. 调用AI生成回复
+                # 10. 调用统一兼容层生成回复
                 messages = [
                     {"role": "system", "content": system_prompt},
                     {"role": "user", "content": user_prompt}
                 ]
 
-                reply = None # 初始化 reply 变量
+                effective_max_tokens = 1500 if image_urls else 500
+                reply = ''
+                try:
+                    llm_result = self._call_llm(
+                        settings,
+                        messages,
+                        cookie_id=cookie_id,
+                        chat_id=chat_id,
+                        item_id=item_id,
+                        sales_stage=stage_result.stage,
+                        image_urls=image_urls,
+                        purpose='vision_reply' if image_urls else 'reply',
+                        max_tokens=effective_max_tokens,
+                        temperature=0.7,
+                    )
+                    reply = (llm_result.text or '').strip()
+                    logger.info(
+                        f"AI调用完成 (账号: {cookie_id}): provider={llm_result.provider} "
+                        f"model={llm_result.model} finish={llm_result.finish_reason or '-'} "
+                        f"latency={llm_result.latency_ms}ms attempts={llm_result.attempts} "
+                        f"tokens={llm_result.usage.get('total_tokens', 0)}"
+                    )
+                    if llm_result.used_reasoning:
+                        logger.warning("AI正文为空，已使用 reasoning_content 作为兜底输出")
+                    if llm_result.fallback_used:
+                        logger.warning("主模型失败，本次回复由备用模型生成")
+                except llm_compat.LLMCompatError as llm_err:
+                    logger.error(
+                        f"AI调用失败 (账号: {cookie_id}): kind={llm_err.kind} "
+                        f"status={llm_err.status_code or '-'} model={llm_err.model or '-'} "
+                        f"hint={llm_err.hint or '-'} error={llm_err}"
+                    )
+                    reply = ''
 
-                if self._is_dashscope_api(settings):
-                    logger.info(f"使用DashScope API生成回复")
-                    reply = self._call_dashscope_api(settings, messages, max_tokens=100, temperature=0.7)
-                
-                elif self._is_gemini_api(settings):
-                    logger.info(f"使用Gemini API生成回复")
-                    reply = self._call_gemini_api(settings, messages, max_tokens=100, temperature=0.7)
-                
-                else:
-                    logger.info(f"使用OpenAI兼容API生成回复")
-                    # 修复 P0-2: 调用已修改的无状态客户端创建方法
-                    client = self._create_openai_client(cookie_id)
-                    if not client:
+                # 11. 空回复/调用失败时使用可配置兜底话术；绝不保存空 assistant 消息
+                if not reply:
+                    if fallback_reply:
+                        logger.warning(f"AI回复为空，使用兜底话术 (账号: {cookie_id})")
+                        reply = fallback_reply
+                    else:
+                        logger.error(f"AI回复为空且未配置兜底话术，本次不回复 (账号: {cookie_id})")
                         return None
-                    logger.info(f"messages:{messages}")
-                    # 视觉模型需要更多max_tokens（Thinking模型有大量隐藏推理token，100会被截断为0-2字输出）
-                    effective_max_tokens = 1500 if image_urls else 100
-                    reply = self._call_openai_api(client, settings, messages, max_tokens=effective_max_tokens, temperature=0.7, image_urls=image_urls)
 
-                # 11. 保存AI回复到对话记录
-                self.save_conversation(chat_id, cookie_id, user_id, item_id, "assistant", reply, intent)
+                # 12. 保存AI回复到对话记录（带阶段）
+                self.save_conversation(
+                    chat_id, cookie_id, user_id, item_id, "assistant", reply, intent,
+                    sales_stage=stage_result.stage,
+                    stage_confidence=stage_result.confidence,
+                    stage_reason=stage_result.reason,
+                )
 
-                # 12. 更新议价次数 (此方法已在 get_bargain_count 中通过 SQL COUNT(*) 隐式实现)
-                if intent == "price":
-                    # self.increment_bargain_count(chat_id, cookie_id) # 此行原先就没有，保持不变
-                    pass
-                
-                logger.info(f"AI回复生成成功 (账号: {cookie_id}): {reply}")
+                logger.info(f"AI回复生成成功 (账号: {cookie_id}, 阶段: {stage_result.stage}): {reply}")
                 return reply
-                
+
         except Exception as e:
             logger.error(f"AI回复生成失败 {cookie_id}: {e}")
-            if hasattr(e, 'response') and hasattr(e.response, 'url'):
-                logger.error(f"请求URL: {e.response.url}")
-            if hasattr(e, 'request') and hasattr(e.request, 'url'):
-                logger.error(f"请求URL: {e.request.url}")
+            if fallback_reply:
+                logger.warning(f"AI回复异常，使用兜底话术 (账号: {cookie_id})")
+                try:
+                    self.save_conversation(
+                        chat_id, cookie_id, user_id, item_id, "assistant", fallback_reply, intent,
+                        sales_stage=stage_result.stage if stage_result else None,
+                        stage_confidence=stage_result.confidence if stage_result else None,
+                        stage_reason=stage_result.reason if stage_result else None,
+                    )
+                except Exception:
+                    pass
+                return fallback_reply
             return None
 
     async def generate_reply_async(self, message: str, item_info: dict, chat_id: str,
@@ -678,22 +567,42 @@ class AIReplyEngine:
             logger.error(f"获取对话上下文失败: {e}")
             return []
     
-    def save_conversation(self, chat_id: str, cookie_id: str, user_id: str, 
-                         item_id: str, role: str, content: str, intent: str = None) -> Optional[str]:
-        """保存对话记录，返回创建时间"""
+    def save_conversation(self, chat_id: str, cookie_id: str, user_id: str,
+                         item_id: str, role: str, content: str, intent: str = None,
+                         sales_stage: str = None, stage_confidence: float = None,
+                         stage_reason: str = None) -> Optional[str]:
+        """保存对话记录，返回创建时间。
+
+        空内容不写入，避免污染上下文和记忆总结。
+        """
+        if content is None or not str(content).strip():
+            logger.warning(f"跳过保存空对话消息: chat={chat_id} role={role}")
+            return None
         try:
             with db_manager.lock:
                 cursor = db_manager.conn.cursor()
-                cursor.execute('''
-                INSERT INTO ai_conversations 
-                (cookie_id, chat_id, user_id, item_id, role, content, intent)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-                ''', (cookie_id, chat_id, user_id, item_id, role, content, intent))
+                try:
+                    cursor.execute('''
+                    INSERT INTO ai_conversations
+                    (cookie_id, chat_id, user_id, item_id, role, content, intent,
+                     sales_stage, stage_confidence, stage_reason)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ''', (cookie_id, chat_id, user_id, item_id, role, content, intent,
+                          sales_stage, stage_confidence, stage_reason))
+                except sqlite3.OperationalError as schema_error:
+                    if 'no such column' not in str(schema_error):
+                        raise
+                    # 迁移尚未完成时的兼容路径
+                    cursor.execute('''
+                    INSERT INTO ai_conversations
+                    (cookie_id, chat_id, user_id, item_id, role, content, intent)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    ''', (cookie_id, chat_id, user_id, item_id, role, content, intent))
                 db_manager.conn.commit()
-                
+
                 # 获取刚插入记录的created_at
                 cursor.execute('''
-                SELECT created_at FROM ai_conversations 
+                SELECT created_at FROM ai_conversations
                 WHERE rowid = last_insert_rowid()
                 ''')
                 result = cursor.fetchone()
@@ -840,6 +749,9 @@ class MemoryEvolutionService:
                     'content': conv['content']
                 })
                 groups[key]['conversation_ids'].append(conv['id'])
+                stages = groups[key].setdefault('stages', [])
+                if conv.get('sales_stage'):
+                    stages.append(conv['sales_stage'])
             
             logger.info(f"记忆进化：处理 {len(groups)} 段新对话")
             
@@ -865,7 +777,12 @@ class MemoryEvolutionService:
         user_id = group['user_id']
         item_id = group['item_id']
         conv_ids = json.dumps(group['conversation_ids'])
-        
+
+        # 商品ID为 auto_ 占位时不写入商品级记忆，避免污染商品库
+        if sales_stage_utils.is_placeholder_item_id(item_id):
+            logger.debug(f"记忆进化跳过：商品ID为占位值 user={user_id} item={item_id}")
+            return
+
         # 构建对话文本
         conv_text = "\n".join([f"{m['role']}: {m['content']}" for m in group['messages']])
         
@@ -879,6 +796,14 @@ class MemoryEvolutionService:
         customer_type = summary.get('customer_type')
         type_confidence = summary.get('type_confidence', 0.5)
         personalized_strategy = summary.get('personalized_strategy')
+        summary_stage = sales_stage_utils.normalize_stage(summary.get('sales_stage'))
+        if not summary_stage:
+            # 模型未给出有效阶段时，用对话中最后一条已判定消息的阶段兜底，
+            # 保证经验至少能被打上售前/售后标签。
+            for stage in reversed(group.get('stages', [])):
+                summary_stage = sales_stage_utils.normalize_stage(stage)
+                if summary_stage:
+                    break
 
         # P0′ 可观测性：本轮分析产出汇总
         lessons_n = len(summary.get('lessons', []))
@@ -886,7 +811,8 @@ class MemoryEvolutionService:
         new_strategy = summary.get('new_strategy_template')
         logger.info(
             f"记忆进化产出: user={user_id} item={item_id} msgs={len(group['messages'])} "
-            f"类型={customer_type} 置信度={type_confidence} 经验={lessons_n}条 知识建议={suggestions_n}条 "
+            f"阶段={summary_stage or 'unknown'} 类型={customer_type} 置信度={type_confidence} "
+            f"经验={lessons_n}条 知识建议={suggestions_n}条 "
             f"新策略={'是' if new_strategy else '否'}"
         )
         
@@ -918,7 +844,8 @@ class MemoryEvolutionService:
                     lesson.get('text', ''),
                     lesson.get('category', 'general'),
                     conv_ids,
-                    customer_type=customer_type
+                    customer_type=customer_type,
+                    sales_stage=summary_stage,
                 )
                 lessons_added += 1
             except Exception as e:
@@ -955,18 +882,13 @@ class MemoryEvolutionService:
         """调AI总结一段对话，返回结构化结果（含客户类型判断和策略进化）"""
         try:
             settings = db_manager.get_ai_reply_settings(cookie_id)
-            if not settings['ai_enabled'] or not settings.get('api_key'):
+            if not settings['ai_enabled'] or not settings.get('model_name'):
                 return None
-            
-            from openai import AsyncOpenAI
-            client = AsyncOpenAI(
-                api_key=settings['api_key'],
-                base_url=settings.get('base_url', '')
-            )
-            
+
             system_prompt = """你是客服对话分析助手。分析以下客服对话，提取关键信息。
 请输出JSON格式（不要输出其他内容）：
 {
+  "sales_stage": "这段对话所处阶段，必须是以下之一：pre_sale|post_sale|refund|unknown",
   "customer_type": "客户类型，必须是以下之一：price_sensitive|hesitant|decisive|friendly|difficult|bargain_heavy|inquiry_only",
   "type_confidence": 0.0到1.0的浮点数，表示判断置信度,
   "customer_profile": "该客户的偏好和特征摘要（1-2句话）",
@@ -980,6 +902,11 @@ class MemoryEvolutionService:
   ],
   "new_strategy_template": "如果你发现当前策略不够好，可以提出一个针对该客户类型的新策略模板（1句话）。如果当前策略够好则留空。"
 }
+阶段判断依据：
+- pre_sale: 买家尚未付款，主要在问价格/参数/库存/购买方式
+- post_sale: 买家已付款或已收到货，在问使用/物流/故障/售后
+- refund: 买家正在退款、已退款或订单已关闭
+- unknown: 无法确定
 客户类型判断依据：
 - price_sensitive: 反复问价格、比价、要求优惠
 - hesitant: 犹豫不决、问很多细节、迟迟不下单
@@ -989,19 +916,24 @@ class MemoryEvolutionService:
 - bargain_heavy: 疯狂砍价、不合理压价、纠缠价格
 - inquiry_only: 只问不买、收集信息、无购买意图
 注意：lessons最多3条，knowledge_suggestions最多2条。如果没有有价值的信息，返回空数组。"""
-            
-            response = await client.chat.completions.create(
-                model=settings['model_name'],
-                messages=[
+
+            config = llm_compat.config_from_settings(
+                settings,
+                cookie_id=cookie_id,
+                max_tokens=800,
+                temperature=0.3,
+                purpose='memory_summary',
+            )
+            llm_result = await asyncio.to_thread(
+                llm_compat.chat_completion,
+                config,
+                [
                     {"role": "system", "content": system_prompt},
                     {"role": "user", "content": f"【对话记录】\n{conv_text[:2000]}"}
                 ],
-                max_tokens=500,
-                temperature=0.3,
-                timeout=30
+                trace={'cookie_id': cookie_id, 'purpose': 'memory_summary'},
             )
-            
-            result_text = response.choices[0].message.content.strip()
+            result_text = (llm_result.text or '').strip()
             # 尝试解析JSON
             if result_text.startswith('```'):
                 result_text = result_text.split('```')[1]

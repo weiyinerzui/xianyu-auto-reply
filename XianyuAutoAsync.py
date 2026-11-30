@@ -3496,77 +3496,78 @@ class XianyuLive:
             return await self.get_item_info(item_id, retry_count + 1)
 
     def extract_item_id_from_message(self, message):
-        """从消息中提取商品ID的辅助方法"""
+        """从消息中提取商品ID的辅助方法。
+
+        重要：message["1"] 字符串通常是 userId@goofish，不能再从中提取任意数字，
+        否则会把买家 userId 当成商品ID，污染商品记忆库。
+        这里只接受带 itemId= 上下文或明确 itemId/item_id 字段的值。
+        """
         try:
-            # 方法1: 从message["1"]中提取（如果是字符串格式）
+            def _valid_item_id(value) -> str:
+                text = str(value or '').strip()
+                return text if len(text) >= 10 and text.isdigit() else ''
+
+            # 方法1: message["1"] 字符串只接受显式 itemId= 参数
             message_1 = message.get('1')
             if isinstance(message_1, str):
-                # 尝试从字符串中提取数字ID
-                id_match = re.search(r'(\d{10,})', message_1)
+                id_match = re.search(r'itemId=(\d{10,})', message_1)
                 if id_match:
-                    logger.info(f"从message[1]字符串中提取商品ID: {id_match.group(1)}")
+                    logger.info(f"从message[1]的itemId参数中提取商品ID: {id_match.group(1)}")
                     return id_match.group(1)
 
-            # 方法2: 从message["3"]中提取
+            # 方法2: 从message["3"]的明确字段中提取
             message_3 = message.get('3', {})
             if isinstance(message_3, dict):
-
-                # 从extension中提取
                 if 'extension' in message_3:
                     extension = message_3['extension']
                     if isinstance(extension, dict):
-                        item_id = extension.get('itemId') or extension.get('item_id')
+                        item_id = _valid_item_id(extension.get('itemId') or extension.get('item_id'))
                         if item_id:
                             logger.info(f"从extension中提取商品ID: {item_id}")
                             return item_id
 
-                # 从bizData中提取
                 if 'bizData' in message_3:
                     biz_data = message_3['bizData']
                     if isinstance(biz_data, dict):
-                        item_id = biz_data.get('itemId') or biz_data.get('item_id')
+                        item_id = _valid_item_id(biz_data.get('itemId') or biz_data.get('item_id'))
                         if item_id:
                             logger.info(f"从bizData中提取商品ID: {item_id}")
                             return item_id
 
-                # 从其他可能的字段中提取
                 for key, value in message_3.items():
                     if isinstance(value, dict):
-                        item_id = value.get('itemId') or value.get('item_id')
+                        item_id = _valid_item_id(value.get('itemId') or value.get('item_id'))
                         if item_id:
                             logger.info(f"从{key}字段中提取商品ID: {item_id}")
                             return item_id
 
-                # 从消息内容中提取数字ID
+                # 消息内容只在带 itemId= 上下文时提取
                 content = message_3.get('content', '')
                 if isinstance(content, str) and content:
-                    id_match = re.search(r'(\d{10,})', content)
+                    id_match = re.search(r'itemId=(\d{10,})', content)
                     if id_match:
                         logger.info(f"【{self.cookie_id}】从消息内容中提取商品ID: {id_match.group(1)}")
                         return id_match.group(1)
 
-            # 方法3: 遍历整个消息结构查找可能的商品ID
+            # 方法3: 递归查找明确的 itemId/item_id 字段，禁止通用 id 字段和任意数字
             def find_item_id_recursive(obj, path=""):
                 if isinstance(obj, dict):
-                    # 直接查找itemId字段
-                    for key in ['itemId', 'item_id', 'id']:
-                        if key in obj and isinstance(obj[key], (str, int)):
-                            value = str(obj[key])
-                            if len(value) >= 10 and value.isdigit():
-                                logger.info(f"从{path}.{key}中提取商品ID: {value}")
-                                return value
+                    for key in ('itemId', 'item_id', 'itemIdStr', 'item_id_str'):
+                        if key in obj:
+                            item_id = _valid_item_id(obj[key])
+                            if item_id:
+                                logger.info(f"从{path}.{key}中提取商品ID: {item_id}")
+                                return item_id
 
-                    # 递归查找
                     for key, value in obj.items():
                         result = find_item_id_recursive(value, f"{path}.{key}" if path else key)
                         if result:
                             return result
 
                 elif isinstance(obj, str):
-                    # 从字符串中提取可能的商品ID
-                    id_match = re.search(r'(\d{10,})', obj)
+                    id_match = re.search(r'itemId=(\d{10,})', obj)
                     if id_match:
-                        logger.info(f"从{path}字符串中提取商品ID: {id_match.group(1)}")
+                        logger.info(f"从{path}字符串的itemId参数中提取商品ID: {id_match.group(1)}")
                         return id_match.group(1)
 
                 return None
@@ -3575,7 +3576,7 @@ class XianyuLive:
             if result:
                 return result
 
-            logger.warning("所有方法都未能提取到商品ID")
+            logger.debug("未找到明确的商品ID")
             return None
 
         except Exception as e:
@@ -4006,11 +4007,18 @@ class XianyuLive:
 
             # 从数据库获取商品信息
             from db_manager import db_manager
-            item_info_raw = db_manager.get_item_info(self.cookie_id, item_id)
+            is_placeholder_item = not item_id or str(item_id).startswith('auto_')
+            if is_placeholder_item:
+                logger.info(
+                    f"【{self.cookie_id}】商品ID为占位值({item_id})，"
+                    f"本次按通用商品回复，且不读写商品级记忆"
+                )
+                item_info_raw = None
+                knowledge_base = ''
+            else:
+                item_info_raw = db_manager.get_item_info(self.cookie_id, item_id)
+                knowledge_base = db_manager.get_item_knowledge_base(self.cookie_id, item_id)
 
-            # 获取知识库内容
-            knowledge_base = db_manager.get_item_knowledge_base(self.cookie_id, item_id)
-            
             if not item_info_raw:
                 logger.warning(f"数据库中无商品信息: {item_id}")
                 # 使用默认商品信息
@@ -8301,6 +8309,7 @@ class XianyuLive:
         _arlog_reply_text = None
         _arlog_send_status = 'unknown'
         _arlog_error = None
+        _arlog_sales_stage = None
         _arlog_db = None
         try:
             from db_manager import db_manager as _arlog_db
@@ -8335,6 +8344,22 @@ class XianyuLive:
 
             # 构造用户URL
             user_url = f'https://www.goofish.com/personal?userId={send_user_id}'
+
+            # 记录本次回复的销售阶段（用于日志/统计；AI 引擎内部还会用更完整的上下文判定）
+            try:
+                from utils import sales_stage as _stage_utils
+                stage_signals = _arlog_db.get_order_signals(self.cookie_id, send_user_id) if _arlog_db else {}
+                stage_event = _arlog_db.get_latest_stage_event(self.cookie_id, chat_id) if _arlog_db else None
+                stage_result = _stage_utils.classify_sales_stage(
+                    send_message,
+                    has_paid_order=bool(stage_signals.get('has_paid_order')),
+                    has_refund_order=bool(stage_signals.get('has_refund_order')),
+                    recent_event_stage=(stage_event or {}).get('sales_stage'),
+                    item_id=item_id,
+                )
+                _arlog_sales_stage = stage_result.stage
+            except Exception as stage_err:
+                logger.debug(f"回复日志阶段判定失败: {self._safe_str(stage_err)}")
 
             reply = None
             # 判断是否启用API回复
@@ -8383,9 +8408,9 @@ class XianyuLive:
                         if default_reply_result and isinstance(default_reply_result, dict):
                             reply_source = '默认'  # 标记为默认回复
                             _arlog_reply_strategy = 'default'
-                            _arlog_reply_text = default_text or ''
                             default_image_url = default_reply_result.get('image_url')
                             default_text = default_reply_result.get('text')
+                            _arlog_reply_text = default_text or ''
                             
                             # 如果存在图片，先发送图片
                             if default_image_url:
@@ -8511,6 +8536,7 @@ class XianyuLive:
                         reply_text=_arlog_reply_text[:500] if _arlog_reply_text else None,
                         send_status=_arlog_send_status,
                         error_message=_arlog_error,
+                        sales_stage=_arlog_sales_stage,
                     )
                 except Exception:
                     pass
@@ -8734,6 +8760,14 @@ class XianyuLive:
                 if not item_id:
                     item_id = self.extract_item_id_from_message(message)
 
+                # 防御：买家 userId 不能被当成商品ID
+                if item_id and user_id and str(item_id) == str(user_id):
+                    logger.warning(
+                        f"【{self.cookie_id}】提取到的商品ID与买家ID相同({item_id})，"
+                        f"判定为无效商品ID"
+                    )
+                    item_id = None
+
                 if not item_id:
                     item_id = f"auto_{user_id}_{int(time.time())}"
                     logger.warning(f"无法提取商品ID，使用默认值: {item_id}")
@@ -8743,13 +8777,28 @@ class XianyuLive:
                 item_id = f"auto_{user_id}_{int(time.time())}"
             # 处理订单状态消息
             try:
-                logger.info(message)
+                # 原始消息可能包含用户隐私和大量业务字段，仅 DEBUG 输出并截断
+                logger.debug(f"原始消息: {str(message)[:500]}")
                 msg_time = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
 
                 # 安全地检查订单状态
                 red_reminder = None
                 if isinstance(message, dict) and "3" in message and isinstance(message["3"], dict):
                     red_reminder = message["3"].get("redReminder")
+
+                red_chat_id = None
+                try:
+                    message_1_red = message.get("1") if isinstance(message, dict) else None
+                    if isinstance(message_1_red, dict):
+                        raw_chat_id = message_1_red.get("2", "")
+                        red_chat_id = str(raw_chat_id).split('@')[0] if raw_chat_id else None
+                    elif isinstance(message_1_red, str) and message_1_red:
+                        # 字符串形态通常是 userId@goofish，会话 ID 与买家 ID 一致
+                        red_chat_id = message_1_red.split('@')[0]
+                    if not red_chat_id and user_id:
+                        red_chat_id = str(user_id)
+                except Exception:
+                    pass
 
                 if red_reminder == '等待买家付款':
                     user_url = f'https://www.goofish.com/personal?userId={user_id}'
@@ -8758,10 +8807,40 @@ class XianyuLive:
                 elif red_reminder == '交易关闭':
                     user_url = f'https://www.goofish.com/personal?userId={user_id}'
                     logger.info(f'[{msg_time}] 【系统】买家 {user_url} 交易关闭')
+                    try:
+                        from db_manager import db_manager as _stage_db
+                        _stage_db.save_stage_event(
+                            cookie_id=self.cookie_id,
+                            chat_id=red_chat_id,
+                            user_id=user_id,
+                            item_id=item_id,
+                            sales_stage='refund',
+                            confidence=0.90,
+                            reason='红条提醒：交易关闭',
+                            source='red_reminder',
+                            message_text=red_reminder,
+                        )
+                    except Exception as stage_err:
+                        logger.debug(f"记录交易关闭阶段事件失败: {self._safe_str(stage_err)}")
                     return
                 elif red_reminder == '等待卖家发货':
                     user_url = f'https://www.goofish.com/personal?userId={user_id}'
                     logger.info(f'[{msg_time}] 【系统】交易成功 {user_url} 等待卖家发货')
+                    try:
+                        from db_manager import db_manager as _stage_db
+                        _stage_db.save_stage_event(
+                            cookie_id=self.cookie_id,
+                            chat_id=red_chat_id,
+                            user_id=user_id,
+                            item_id=item_id,
+                            sales_stage='post_sale',
+                            confidence=0.95,
+                            reason='红条提醒：等待卖家发货（已付款）',
+                            source='red_reminder',
+                            message_text=red_reminder,
+                        )
+                    except Exception as stage_err:
+                        logger.debug(f"记录已付款阶段事件失败: {self._safe_str(stage_err)}")
                     # 触发自动发货
                     logger.info(f'[{msg_time}] 【{self.cookie_id}】检测到付款消息（redReminder=等待卖家发货），准备自动发货')
                     await self._handle_auto_delivery(websocket, message, "买家", user_id, item_id, user_id, msg_time)
@@ -8913,6 +8992,31 @@ class XianyuLive:
                 except Exception as e:
                     logger.error(f"订单状态处理失败: {self._safe_str(e)}")
 
+            # 记录系统消息中的阶段事件；退款/交易关闭消息不进入 AI 回复和记忆库
+            try:
+                from utils import sales_stage as _stage_utils
+                stage_event = _stage_utils.detect_system_event(send_message)
+                if stage_event:
+                    from db_manager import db_manager as _stage_db
+                    _stage_db.save_stage_event(
+                        cookie_id=self.cookie_id,
+                        chat_id=chat_id,
+                        user_id=send_user_id,
+                        item_id=item_id,
+                        sales_stage=stage_event.stage,
+                        confidence=stage_event.confidence,
+                        reason=stage_event.reason,
+                        source='system_message',
+                        message_text=send_message,
+                    )
+                    if stage_event.block_ai:
+                        logger.info(
+                            f"[{msg_time}] 【{self.cookie_id}】{stage_event.reason}，不进入AI回复"
+                        )
+                        return
+            except Exception as stage_err:
+                logger.debug(f"处理系统阶段事件失败: {self._safe_str(stage_err)}")
+
             # 【优先处理】检查系统消息和自动发货触发消息（不受人工接入暂停影响）
             if send_message == '[我已拍下，待付款]':
                 logger.info(f'[{msg_time}] 【{self.cookie_id}】系统消息不处理')
@@ -9054,7 +9158,7 @@ class XianyuLive:
 
         except Exception as e:
             logger.error(f"处理消息时发生错误: {self._safe_str(e)}")
-            logger.warning(f"原始消息: {message_data}")
+            logger.debug(f"原始消息: {str(message_data)[:500]}")
 
     async def main(self):
         """主程序入口"""

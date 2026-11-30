@@ -21,6 +21,7 @@ import cookie_manager
 from db_manager import db_manager
 from file_log_collector import setup_file_logging, get_file_log_collector
 from ai_reply_engine import ai_reply_engine
+from utils import llm_compat
 from utils.qr_login import qr_login_manager
 from utils.xianyu_utils import trans_cookies
 from utils.image_utils import image_manager
@@ -5106,6 +5107,11 @@ class AIReplySettings(BaseModel):
     vision_model_name: Optional[str] = None
     vision_api_key: Optional[str] = None
     vision_base_url: Optional[str] = None
+    backup_model_name: Optional[str] = None
+    backup_api_key: Optional[str] = None
+    backup_base_url: Optional[str] = None
+    extra_body_json: Optional[str] = None
+    fallback_reply: Optional[str] = None
     max_discount_percent: Optional[int] = None
     max_discount_amount: Optional[int] = None
     max_bargain_rounds: Optional[int] = None
@@ -5393,8 +5399,21 @@ def update_ai_reply_settings(cookie_id: str, settings: AIReplySettings, current_
         # 使用 exclude_unset=True 只包含请求中明确提供的字段
         # 这样可以防止Pydantic的默认值覆盖数据库中已有的值（例如NULL）
         settings_dict = settings.dict(exclude_unset=True)
-        logger.info(f"接收到AI回复设置更新请求 {cookie_id}: {settings_dict}")
-        
+        if 'extra_body_json' in settings_dict:
+            extra_body_json = str(settings_dict.get('extra_body_json') or '').strip()
+            settings_dict['extra_body_json'] = extra_body_json
+            if extra_body_json:
+                try:
+                    parsed_extra = json.loads(extra_body_json)
+                    if not isinstance(parsed_extra, dict):
+                        raise ValueError('必须是 JSON 对象')
+                except (TypeError, ValueError) as extra_err:
+                    raise HTTPException(status_code=400, detail=f'额外参数 JSON 格式错误: {extra_err}')
+        logger.info(
+            f"接收到AI回复设置更新请求 {cookie_id}: "
+            f"fields={list(settings_dict.keys())}"
+        )
+
         success = db_manager.save_ai_reply_settings(cookie_id, settings_dict)
 
         if success:
@@ -5416,6 +5435,32 @@ def update_ai_reply_settings(cookie_id: str, settings: AIReplySettings, current_
         raise HTTPException(status_code=500, detail=f"服务器错误: {str(e)}")
 
 
+@app.get("/api/ai/health")
+def get_ai_health(
+    cookie_id: str,
+    days: int = 7,
+    current_user: Dict[str, Any] = Depends(get_current_user)
+):
+    """AI 调用健康度：成功率、空回复、延迟、token 和最近失败。"""
+    try:
+        user_id = current_user['user_id']
+        user_cookies = db_manager.get_all_cookies(user_id)
+        if cookie_id not in user_cookies:
+            raise HTTPException(status_code=403, detail="无权限访问该Cookie")
+        stats = db_manager.get_ai_call_stats(cookie_id=cookie_id, days=max(1, min(days, 90)))
+        failures = db_manager.get_recent_ai_call_failures(cookie_id=cookie_id, limit=20)
+        return {
+            "cookie_id": cookie_id,
+            "stats": stats,
+            "recent_failures": failures,
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"获取 AI 健康度异常: {e}")
+        raise HTTPException(status_code=500, detail=f"服务器错误: {str(e)}")
+
+
 @app.get("/ai-reply-settings")
 def get_all_ai_reply_settings(current_user: Dict[str, Any] = Depends(get_current_user)):
     """获取当前用户所有账号的AI回复设置"""
@@ -5432,6 +5477,30 @@ def get_all_ai_reply_settings(current_user: Dict[str, Any] = Depends(get_current
     except Exception as e:
         logger.error(f"获取所有AI回复设置异常: {e}")
         raise HTTPException(status_code=500, detail=f"服务器错误: {str(e)}")
+
+
+def _friendly_llm_test_error(error: llm_compat.LLMCompatError) -> str:
+    """把兼容层错误转换成前端可读提示。"""
+    kind = error.kind
+    if kind == 'auth':
+        return "API Key 无效或已过期，请检查 API Key 是否正确"
+    if kind == 'not_found':
+        return "模型或接口地址不存在，请检查模型名称和 Base URL 是否正确"
+    if kind in ('connection', 'timeout'):
+        return f"无法连接到 API 地址，请检查网络、代理或 Base URL。详情：{error}"
+    if kind == 'rate_limit':
+        return "API 调用频率超限，请稍后再试"
+    if kind == 'quota':
+        return "API 额度不足，请检查账户余额"
+    if kind == 'empty_response':
+        return f"接口返回空内容（content=None/空字符串）。{error.hint or ''}".strip()
+    if kind == 'length':
+        return f"模型输出被截断且正文为空，通常是 max_tokens 太小或推理模型消耗了额度。{error.hint or ''}".strip()
+    if kind == 'content_filtered':
+        return "模型输出被内容安全策略拦截，请调整测试内容或更换模型"
+    if kind == 'bad_request':
+        return f"服务商不接受当前请求参数。{error.hint or ''} 原始信息：{error}"[:400]
+    return f"测试失败：{error}"[:300]
 
 
 @app.post("/ai-reply-test/{cookie_id}")
@@ -5468,67 +5537,50 @@ def test_ai_reply(cookie_id: str, test_data: dict, _: None = Depends(require_aut
             vision_api_key = vision_cfg.get('vision_api_key', '').strip()
             vision_base_url = vision_cfg.get('vision_base_url', '').strip()
             vision_model_name = vision_cfg.get('vision_model_name', '').strip()
-            
-            if not vision_api_key:
+
+            if not vision_api_key and not llm_compat.is_local_base_url(vision_base_url):
                 raise HTTPException(status_code=400, detail='视觉 API Key 不能为空')
             if not vision_base_url:
                 raise HTTPException(status_code=400, detail='视觉 API 地址不能为空')
             if not vision_model_name:
                 raise HTTPException(status_code=400, detail='视觉模型名称不能为空')
-            
+
             logger.info(f"【视觉模型临时配置测试】cookie_id={cookie_id}, base_url={vision_base_url}, model={vision_model_name}")
-            
+
             try:
-                from openai import OpenAI
-                test_client = OpenAI(api_key=vision_api_key, base_url=vision_base_url)
-                
-                # 构建多模态测试消息：文字 + 一个小测试图片URL
+                # 构建多模态测试消息：文字 + 一个极小的1x1白色PNG
                 test_message = test_data.get('message', '请描述这张图片的内容')
-                # 使用一个极小的1x1白色PNG作为测试图片（不会消耗视觉模型大量token）
                 test_image_url = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8/5+hHgAHggJ/PchI7wAAAABJRU5ErkJggg=="
-                
-                logger.info(f"【视觉模型临时配置测试】开始调用 API: model={vision_model_name}")
-                
-                response = test_client.chat.completions.create(
+                config = llm_compat.LLMConfig(
                     model=vision_model_name,
-                    messages=[
-                        {"role": "system", "content": "你是一个友好的助手"},
-                        {"role": "user", "content": [
-                            {"type": "text", "text": test_message},
-                            {"type": "image_url", "image_url": {"url": test_image_url}}
-                        ]}
-                    ],
-                    max_tokens=50,
-                    temperature=0.7
+                    api_key=vision_api_key,
+                    base_url=vision_base_url,
+                    max_tokens=64,
+                    temperature=0.7,
+                    timeout=40,
+                    purpose='test_vision',
                 )
-                
-                reply = response.choices[0].message.content.strip()
-                logger.info(f"【视觉模型临时配置测试】成功，回复: {reply[:50]}...")
+                result = llm_compat.chat_completion(
+                    config,
+                    [
+                        {"role": "system", "content": "你是一个友好的助手"},
+                        {"role": "user", "content": test_message},
+                    ],
+                    image_urls=[test_image_url],
+                    trace={'cookie_id': cookie_id, 'purpose': 'test_vision'},
+                )
+                logger.info(f"【视觉模型临时配置测试】成功，回复: {result.text[:50]}...")
                 return {
                     "success": True,
                     "message": "视觉模型测试成功！API 配置正确，连接正常。",
-                    "reply": reply
+                    "reply": result.text,
+                    "provider": result.provider,
+                    "finish_reason": result.finish_reason,
+                    "attempts": result.attempts,
                 }
-                
-            except Exception as e:
-                logger.error(f"【视觉模型临时配置测试】失败: {e}")
-                import traceback
-                logger.error(f"详细错误: {traceback.format_exc()}")
-                
-                error_msg = str(e)
-                
-                if "authentication" in error_msg.lower() or "unauthorized" in error_msg.lower() or "api key" in error_msg.lower() or "401" in error_msg:
-                    raise HTTPException(status_code=400, detail="视觉 API Key 无效或已过期，请检查 API Key 是否正确")
-                elif "not found" in error_msg.lower() or "404" in error_msg:
-                    raise HTTPException(status_code=400, detail=f"视觉模型 '{vision_model_name}' 不存在，请检查模型名称是否正确")
-                elif "connection" in error_msg.lower() or "network" in error_msg.lower() or "timeout" in error_msg.lower():
-                    raise HTTPException(status_code=400, detail=f"无法连接到视觉 API 地址 '{vision_base_url}'，请检查网络或 URL 是否正确")
-                elif "rate limit" in error_msg.lower() or "429" in error_msg:
-                    raise HTTPException(status_code=400, detail="视觉 API 调用频率超限，请稍后再试")
-                elif "quota" in error_msg.lower() or "insufficient" in error_msg.lower():
-                    raise HTTPException(status_code=400, detail="视觉 API 额度不足，请检查账户余额")
-                else:
-                    raise HTTPException(status_code=400, detail=f"视觉模型测试失败: {error_msg[:200]}")
+            except llm_compat.LLMCompatError as e:
+                logger.error(f"【视觉模型临时配置测试】失败: kind={e.kind} status={e.status_code} error={e}")
+                raise HTTPException(status_code=400, detail=_friendly_llm_test_error(e))
 
         # 🔧 文本模型临时配置测试
         if 'test_settings' in test_data and test_data['test_settings']:
@@ -5538,66 +5590,57 @@ def test_ai_reply(cookie_id: str, test_data: dict, _: None = Depends(require_aut
             base_url = test_settings.get('base_url', '').strip()
             model_name = test_settings.get('model_name', '').strip()
             
-            # 验证必填字段
-            if not api_key:
+            # 验证必填字段（本机/局域网地址允许空 Key）
+            if not api_key and not llm_compat.is_local_base_url(base_url):
                 raise HTTPException(status_code=400, detail='API Key 不能为空')
             if not base_url:
                 raise HTTPException(status_code=400, detail='API 地址不能为空')
             if not model_name:
                 raise HTTPException(status_code=400, detail='模型名称不能为空')
-            
+
+            extra_body_json = str(test_settings.get('extra_body_json') or '').strip()
+            if extra_body_json:
+                try:
+                    parsed_extra = json.loads(extra_body_json)
+                    if not isinstance(parsed_extra, dict):
+                        raise ValueError('必须是 JSON 对象')
+                except (TypeError, ValueError) as extra_err:
+                    raise HTTPException(status_code=400, detail=f'额外参数 JSON 格式错误: {extra_err}')
+
             logger.info(f"【临时配置测试】cookie_id={cookie_id}, base_url={base_url}, model={model_name}")
-            
-            # 直接创建临时客户端进行测试
+
             try:
-                from openai import OpenAI
-                test_client = OpenAI(api_key=api_key, base_url=base_url)
-                
-                # 构造测试消息
                 test_message = test_data.get('message', '你好')
-                
-                logger.info(f"【临时配置测试】开始调用 API: model={model_name}, message={test_message[:20]}...")
-                
-                # 简单测试：直接调用 API
-                response = test_client.chat.completions.create(
+                config = llm_compat.LLMConfig(
                     model=model_name,
-                    messages=[
-                        {"role": "system", "content": "你是一个友好的助手"},
-                        {"role": "user", "content": test_message}
-                    ],
-                    max_tokens=50,
-                    temperature=0.7
+                    api_key=api_key,
+                    base_url=base_url,
+                    max_tokens=64,
+                    temperature=0.7,
+                    timeout=30,
+                    extra_body=llm_compat.parse_extra_body(extra_body_json),
+                    purpose='test',
                 )
-                
-                reply = response.choices[0].message.content.strip()
-                logger.info(f"【临时配置测试】成功，回复: {reply[:50]}...")
+                result = llm_compat.chat_completion(
+                    config,
+                    [
+                        {"role": "system", "content": "你是一个友好的助手"},
+                        {"role": "user", "content": test_message},
+                    ],
+                    trace={'cookie_id': cookie_id, 'purpose': 'test'},
+                )
+                logger.info(f"【临时配置测试】成功，回复: {result.text[:50]}...")
                 return {
                     "success": True,
                     "message": "测试成功！API 配置正确，连接正常。",
-                    "reply": reply
+                    "reply": result.text,
+                    "provider": result.provider,
+                    "finish_reason": result.finish_reason,
+                    "attempts": result.attempts,
                 }
-                
-            except Exception as e:
-                logger.error(f"【临时配置测试】失败: {e}")
-                import traceback
-                logger.error(f"详细错误: {traceback.format_exc()}")
-                
-                error_msg = str(e)
-                
-                # 提供更友好的错误提示
-                if "authentication" in error_msg.lower() or "unauthorized" in error_msg.lower() or "api key" in error_msg.lower() or "401" in error_msg:
-                    raise HTTPException(status_code=400, detail="API Key 无效或已过期，请检查 API Key 是否正确")
-                elif "not found" in error_msg.lower() or "404" in error_msg:
-                    raise HTTPException(status_code=400, detail=f"模型 '{model_name}' 不存在，请检查模型名称是否正确")
-                elif "connection" in error_msg.lower() or "network" in error_msg.lower() or "timeout" in error_msg.lower():
-                    raise HTTPException(status_code=400, detail=f"无法连接到 API 地址 '{base_url}'，请检查网络或 URL 是否正确")
-                elif "rate limit" in error_msg.lower() or "429" in error_msg:
-                    raise HTTPException(status_code=400, detail="API 调用频率超限，请稍后再试")
-                elif "quota" in error_msg.lower() or "insufficient" in error_msg.lower():
-                    raise HTTPException(status_code=400, detail="API 额度不足，请检查账户余额")
-                else:
-                    # 返回原始错误信息
-                    raise HTTPException(status_code=400, detail=f"测试失败: {error_msg[:200]}")
+            except llm_compat.LLMCompatError as e:
+                logger.error(f"【临时配置测试】失败: kind={e.kind} status={e.status_code} error={e}")
+                raise HTTPException(status_code=400, detail=_friendly_llm_test_error(e))
         
         else:
             # 使用数据库中已保存的配置（原有逻辑）
@@ -5609,41 +5652,58 @@ def test_ai_reply(cookie_id: str, test_data: dict, _: None = Depends(require_aut
 
             # 检查AI设置是否完整
             settings = db_manager.get_ai_reply_settings(cookie_id)
-            if not settings.get('api_key'):
+            if not settings.get('api_key') and not llm_compat.is_local_base_url(settings.get('base_url', '')):
                 raise HTTPException(status_code=400, detail='未配置API Key，请先在AI设置中配置API Key')
             if not settings.get('base_url'):
                 raise HTTPException(status_code=400, detail='未配置API地址，请先在AI设置中配置API地址')
+            if not settings.get('model_name'):
+                raise HTTPException(status_code=400, detail='未配置模型名称，请先在AI设置中配置模型')
 
             logger.info(f"【已保存配置测试】base_url={settings.get('base_url')}, model={settings.get('model_name')}")
 
             # 构造测试数据
             test_message = test_data.get('message', '你好')
-            test_item_info = {
-                'title': test_data.get('item_title', '测试商品'),
-                'price': test_data.get('item_price', 100),
-                'desc': test_data.get('item_desc', '这是一个测试商品')
+
+            # 直接测试服务商调用，避免 generate_reply 的兜底话术把失败伪装成成功，
+            # 也避免测试对话写入真实会话记录。
+            try:
+                config = llm_compat.config_from_settings(
+                    settings,
+                    cookie_id=cookie_id,
+                    max_tokens=64,
+                    temperature=0.7,
+                    purpose='test_saved',
+                )
+                fallback_config = llm_compat.build_fallback_config(
+                    settings,
+                    cookie_id=cookie_id,
+                    max_tokens=64,
+                    temperature=0.7,
+                    purpose='test_saved',
+                )
+                result = llm_compat.chat_completion(
+                    config,
+                    [
+                        {"role": "system", "content": "你是一个友好的助手"},
+                        {"role": "user", "content": test_message},
+                    ],
+                    trace={'cookie_id': cookie_id, 'purpose': 'test_saved'},
+                    fallback_config=fallback_config,
+                )
+            except llm_compat.LLMCompatError as e:
+                logger.error(f"【已保存配置测试】失败: kind={e.kind} status={e.status_code} error={e}")
+                raise HTTPException(status_code=400, detail=_friendly_llm_test_error(e))
+
+            logger.info(f"【已保存配置测试】成功，回复: {result.text[:50]}...")
+            return {
+                "success": True,
+                "message": "测试成功！",
+                "reply": result.text,
+                "provider": result.provider,
+                "finish_reason": result.finish_reason,
+                "attempts": result.attempts,
+                "fallback_used": result.fallback_used,
             }
-
-            # 生成测试回复（跳过等待时间）
-            reply = ai_reply_engine.generate_reply(
-                message=test_message,
-                item_info=test_item_info,
-                chat_id=f"test_{int(time.time())}",
-                cookie_id=cookie_id,
-                user_id="test_user",
-                item_id="test_item",
-                skip_wait=True  # 测试时跳过10秒等待
-            )
-
-            if reply:
-                logger.info(f"【已保存配置测试】成功，回复: {reply[:50]}...")
-                return {
-                    "success": True,
-                    "message": "测试成功！",
-                    "reply": reply
-                }
-            else:
-                raise HTTPException(status_code=400, detail="AI回复生成失败，请检查API Key是否正确、API地址是否可访问")
 
     except HTTPException:
         raise
