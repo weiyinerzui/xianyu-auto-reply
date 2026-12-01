@@ -110,6 +110,7 @@ RUN apt-get update && \
         libxss1 \
         libasound2 \
         libatspi2.0-0 \
+        libatomic1 \
         libgtk-3-0 \
         libgdk-pixbuf2.0-0 \
         libxcursor1 \
