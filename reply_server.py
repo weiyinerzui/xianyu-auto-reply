@@ -5239,6 +5239,8 @@ class AIReplySettings(BaseModel):
     # 人工接管：开启后卖家手动回复只暂停该买家该商品的 AI，关键词/默认回复继续生效
     manual_reply_ai_pause_enabled: Optional[bool] = None
     manual_reply_ai_pause_minutes: Optional[int] = None
+    # 已下单用户禁止 AI 回复（默认关闭；命中后落默认回复）
+    ai_reply_block_ordered_users: Optional[bool] = None
 
 
 class SuggestionBatchRequest(BaseModel):

@@ -371,6 +371,7 @@ class DBManager:
                 custom_prompts TEXT,
                 manual_reply_ai_pause_enabled INTEGER DEFAULT 0,
                 manual_reply_ai_pause_minutes INTEGER DEFAULT 10,
+                ai_reply_block_ordered_users INTEGER DEFAULT 0,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 FOREIGN KEY (cookie_id) REFERENCES cookies(id) ON DELETE CASCADE
@@ -1211,6 +1212,7 @@ class DBManager:
             ('ai_reply_settings', 'request_timeout', 'INTEGER DEFAULT 60'),
             ('ai_reply_settings', 'max_reply_tokens', 'INTEGER DEFAULT 500'),
             ('ai_reply_settings', 'temperature', 'REAL DEFAULT 0.7'),
+            ('ai_reply_settings', 'ai_reply_block_ordered_users', 'INTEGER DEFAULT 0'),
             ('knowledge_suggestions', 'sales_stage', 'TEXT'),
             ('knowledge_suggestions', 'normalized_question', 'TEXT'),
             ('knowledge_suggestions', 'ask_count', 'INTEGER DEFAULT 1'),
@@ -2694,6 +2696,10 @@ class DBManager:
                             pause_minutes = 10
                         update_parts.append('manual_reply_ai_pause_minutes = ?')
                         values.append(max(1, min(pause_minutes, 1440)))
+                    # 已下单用户禁止 AI 回复（默认关）
+                    if 'ai_reply_block_ordered_users' in settings:
+                        update_parts.append('ai_reply_block_ordered_users = ?')
+                        values.append(1 if settings['ai_reply_block_ordered_users'] else 0)
                     
                     # 可选字段：只有明确传入时才更新（支持设置为NULL或空字符串）
                     if 'model_name' in settings:
@@ -2763,8 +2769,9 @@ class DBManager:
                      banned_words, reasoning_model, request_timeout, max_reply_tokens, temperature,
                      max_discount_percent, max_discount_amount, max_bargain_rounds,
                      custom_prompts, manual_reply_ai_pause_enabled, manual_reply_ai_pause_minutes,
+                     ai_reply_block_ordered_users,
                      updated_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
                     ''', (
                         cookie_id,
                         settings.get('ai_enabled', False),
@@ -2789,7 +2796,8 @@ class DBManager:
                         settings.get('max_bargain_rounds', 3),
                         settings.get('custom_prompts', ''),
                         1 if settings.get('manual_reply_ai_pause_enabled') else 0,
-                        max(1, min(int(settings.get('manual_reply_ai_pause_minutes', 10) or 10), 1440))
+                        max(1, min(int(settings.get('manual_reply_ai_pause_minutes', 10) or 10), 1440)),
+                        1 if settings.get('ai_reply_block_ordered_users') else 0
                     ))
                 
                 self.conn.commit()
@@ -2818,7 +2826,8 @@ class DBManager:
                        backup_model_name, backup_api_key, backup_base_url, extra_body_json, fallback_reply,
                        banned_words, reasoning_model, request_timeout, max_reply_tokens, temperature,
                        max_discount_percent, max_discount_amount, max_bargain_rounds,
-                       custom_prompts, manual_reply_ai_pause_enabled, manual_reply_ai_pause_minutes
+                       custom_prompts, manual_reply_ai_pause_enabled, manual_reply_ai_pause_minutes,
+                       ai_reply_block_ordered_users
                 FROM ai_reply_settings WHERE cookie_id = ?
                 ''', (cookie_id,))
 
@@ -2879,6 +2888,7 @@ class DBManager:
                         'custom_prompts': result[20],
                         'manual_reply_ai_pause_enabled': bool(result[21]),
                         'manual_reply_ai_pause_minutes': int(result[22]) if result[22] else 10,
+                        'ai_reply_block_ordered_users': bool(result[23]),
                         'config_sources': {
                             'model_name': 'account' if account_model else 'system',
                             'api_key': 'account' if account_api_key else 'system',
@@ -2912,6 +2922,7 @@ class DBManager:
                         'custom_prompts': '',
                         'manual_reply_ai_pause_enabled': False,
                         'manual_reply_ai_pause_minutes': 10,
+                        'ai_reply_block_ordered_users': False,
                         'config_sources': {
                             'model_name': 'system',
                             'api_key': 'system',
@@ -2945,6 +2956,7 @@ class DBManager:
                     'custom_prompts': '',
                     'manual_reply_ai_pause_enabled': False,
                     'manual_reply_ai_pause_minutes': 10,
+                    'ai_reply_block_ordered_users': False,
                     'config_sources': {
                         'model_name': 'fallback',
                         'api_key': 'fallback',
@@ -7603,6 +7615,28 @@ class DBManager:
             except Exception as e:
                 logger.error(f"查询买家订单信号失败: {e}")
                 return result
+
+    def has_order_for_buyer(self, cookie_id: str, buyer_id: str) -> bool:
+        """该买家在当前账号下是否存在任何订单（B7：已下单用户不走 AI）。
+
+        注意：只认非空的 cookie_id / buyer_id，避免脏数据把所有人都命中；
+        查询失败按「无订单」降级，宁可多回一句 AI 也不要误伤未下单买家。
+        """
+        cookie_key = str(cookie_id or '').strip()
+        buyer_key = str(buyer_id or '').strip()
+        if not cookie_key or not buyer_key:
+            return False
+        with self.lock:
+            try:
+                cursor = self.conn.cursor()
+                cursor.execute(
+                    "SELECT 1 FROM orders WHERE cookie_id = ? AND buyer_id = ? LIMIT 1",
+                    (cookie_key, buyer_key),
+                )
+                return cursor.fetchone() is not None
+            except Exception as e:
+                logger.error(f"查询买家订单存在性失败: {e}")
+                return False
 
     def get_order_by_id(self, order_id: str):
         """根据订单ID获取订单信息"""

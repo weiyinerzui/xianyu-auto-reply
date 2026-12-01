@@ -174,6 +174,8 @@ export interface AIReplySettings {
   // 人工接管：开启后卖家手动回复只暂停该买家该商品的 AI，关键词/默认回复继续生效
   manual_reply_ai_pause_enabled?: boolean
   manual_reply_ai_pause_minutes?: number
+  // 已下单用户禁止 AI 回复（命中后落默认回复）
+  ai_reply_block_ordered_users?: boolean
   // 兼容旧字段（前端内部使用）
   enabled?: boolean
 }
@@ -236,6 +238,10 @@ export const updateAIReplySettings = (cookieId: string, settings: Partial<AIRepl
   }
   if (settings.manual_reply_ai_pause_minutes !== undefined) {
     payload.manual_reply_ai_pause_minutes = settings.manual_reply_ai_pause_minutes
+  }
+  // 已下单用户禁止 AI 回复
+  if (settings.ai_reply_block_ordered_users !== undefined) {
+    payload.ai_reply_block_ordered_users = settings.ai_reply_block_ordered_users
   }
   // Phase 3/4：输出护栏与模型参数
   if (settings.banned_words !== undefined) {

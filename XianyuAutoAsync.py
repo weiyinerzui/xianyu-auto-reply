@@ -4001,6 +4001,22 @@ class XianyuLive:
                 logger.warning(f"账号 {self.cookie_id} 未启用AI回复")
                 return None
 
+            # B7：已下单用户禁止 AI 回复（账号开关，默认关闭）。
+            # 命中后返回 None，让上游落到默认回复，售后场景仍有人工兜底话术。
+            if ai_settings is not None and ai_settings.get('ai_reply_block_ordered_users'):
+                try:
+                    from utils.ordered_user_guard import should_skip_ai_for_ordered_user
+                    if should_skip_ai_for_ordered_user(ai_settings, self.cookie_id, send_user_id):
+                        logger.info(
+                            f"【{self.cookie_id}】买家 {send_user_id} 已下单，"
+                            f"按账号设置跳过AI回复，改用默认回复"
+                        )
+                        return None
+                except Exception as order_err:
+                    logger.warning(
+                        f"【{self.cookie_id}】已下单用户判断失败，继续走AI: {self._safe_str(order_err)}"
+                    )
+
             # 人工接管后仅暂停 AI（按 账号+买家+商品 精确维度）；关键词与默认回复不受影响
             if ai_settings is not None and ai_settings.get('manual_reply_ai_pause_enabled'):
                 remaining = pause_manager.get_remaining_ai_pause_time(
