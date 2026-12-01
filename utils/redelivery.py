@@ -159,10 +159,46 @@ async def redeliver_order(instance: Any, order: Dict[str, Any]) -> RedeliveryRes
     return RedeliveryResult(True, True, "补发成功")
 
 
+async def _process_candidate(order: Dict[str, Any], notes: list) -> str:
+    """处理单个候选订单，返回 success / failed / skipped。"""
+    from db_manager import db_manager
+    from XianyuAutoAsync import XianyuLive
+
+    order_id = str(order.get("order_id") or "")
+    cookie_id = str(order.get("cookie_id") or "")
+    instance = XianyuLive.get_instance(cookie_id) if cookie_id else None
+    if instance is None:
+        notes.append(f"{order_id}:账号未运行")
+        return "skipped"
+
+    try:
+        result = await redeliver_order(instance, order)
+    except Exception as e:  # pragma: no cover - redeliver_order 已内部兜底
+        logger.error(f"[自动补发货] 订单 {order_id} 处理异常: {e}")
+        result = RedeliveryResult(True, False, f"处理异常: {e}")
+
+    if result.attempted:
+        db_manager.record_redelivery_attempt(order_id, result.success, result.reason)
+    if result.success:
+        return "success"
+    notes.append(f"{order_id}:{result.reason}")
+    return "failed" if result.attempted else "skipped"
+
+
+def _format_summary(counts: Dict[str, int], notes: list) -> str:
+    summary = (
+        f"补发成功 {counts.get('success', 0)} 单，"
+        f"失败 {counts.get('failed', 0)} 单，"
+        f"跳过 {counts.get('skipped', 0)} 单"
+    )
+    if notes:
+        summary += "；" + "；".join(notes[:5])
+    return summary
+
+
 async def execute_redelivery() -> str:
     """定时任务入口：扫候选订单并逐个补发（单轮限量，失败不影响其他订单）。"""
     from db_manager import db_manager
-    from XianyuAutoAsync import XianyuLive
 
     if db_manager.conn is None:
         return "数据库未初始化，跳过"
@@ -181,41 +217,12 @@ async def execute_redelivery() -> str:
     if not candidates:
         return "无待补发订单"
 
-    success_count = 0
-    failed_count = 0
-    skipped_count = 0
-    notes = []
-
+    counts = {"success": 0, "failed": 0, "skipped": 0}
+    notes: list = []
     for order in candidates:
-        order_id = str(order.get("order_id") or "")
-        cookie_id = str(order.get("cookie_id") or "")
-        instance = XianyuLive.get_instance(cookie_id) if cookie_id else None
-        if instance is None:
-            skipped_count += 1
-            notes.append(f"{order_id}:账号未运行")
-            continue
+        status = await _process_candidate(order, notes)
+        counts[status] = counts.get(status, 0) + 1
 
-        try:
-            result = await redeliver_order(instance, order)
-        except Exception as e:  # pragma: no cover - redeliver_order 已内部兜底
-            logger.error(f"[自动补发货] 订单 {order_id} 处理异常: {e}")
-            result = RedeliveryResult(True, False, f"处理异常: {e}")
-
-        if result.attempted:
-            db_manager.record_redelivery_attempt(order_id, result.success, result.reason)
-        if result.success:
-            success_count += 1
-        elif result.attempted:
-            failed_count += 1
-        else:
-            skipped_count += 1
-        if not result.success:
-            notes.append(f"{order_id}:{result.reason}")
-
-    summary = (
-        f"补发成功 {success_count} 单，失败 {failed_count} 单，跳过 {skipped_count} 单"
-    )
-    if notes:
-        summary += "；" + "；".join(notes[:5])
+    summary = _format_summary(counts, notes)
     logger.info(f"[自动补发货] {summary}")
     return summary
