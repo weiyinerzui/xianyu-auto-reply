@@ -21,6 +21,7 @@ import { QuickPhrases } from '@/pages/settings/QuickPhrases'
 import { AutoReplyLogs } from '@/pages/admin/AutoReplyLogs'
 import { IntentStats } from '@/pages/admin/IntentStats'
 import { ItemReplies } from '@/pages/item-replies/ItemReplies'
+import { ItemMemory } from '@/pages/memory/ItemMemory'
 import { ItemSearch } from '@/pages/search/ItemSearch'
 import { Users } from '@/pages/admin/Users'
 import { Logs } from '@/pages/admin/Logs'
@@ -158,6 +159,7 @@ function App() {
           <Route path="orders" element={<Orders />} />
           <Route path="keywords" element={<Keywords />} />
           <Route path="item-replies" element={<ItemReplies />} />
+          <Route path="memory" element={<ItemMemory />} />
           <Route path="cards" element={<Cards />} />
           <Route path="delivery" element={<Delivery />} />
           <Route path="notification-channels" element={<NotificationChannels />} />

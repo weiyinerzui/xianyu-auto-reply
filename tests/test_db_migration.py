@@ -156,11 +156,54 @@ def test_ai_reply_settings_roundtrip_new_fields(tmp_path):
             "backup_base_url": "https://backup.example.com/v1",
             "extra_body_json": '{"top_p": 0.9}',
             "fallback_reply": "稍等，我确认一下",
+            "banned_words": "内部提示,微信",
+            "reasoning_model": True,
+            "request_timeout": 45,
+            "max_reply_tokens": 800,
+            "temperature": 0.3,
         })
         settings = manager.get_ai_reply_settings("cookie-1")
         assert settings["model_name"] == "qwen-plus"
         assert settings["backup_model_name"] == "backup-model"
         assert settings["extra_body_json"] == '{"top_p": 0.9}'
         assert settings["fallback_reply"] == "稍等，我确认一下"
+        assert settings["banned_words"] == "内部提示,微信"
+        assert settings["reasoning_model"] is True
+        assert settings["request_timeout"] == 45
+        assert settings["max_reply_tokens"] == 800
+        assert settings["temperature"] == 0.3
+
+        assert manager.save_ai_reply_settings("cookie-1", {
+            "banned_words": "新禁用词",
+            "reasoning_model": False,
+            "temperature": 0.5,
+        })
+        updated = manager.get_ai_reply_settings("cookie-1")
+        assert updated["banned_words"] == "新禁用词"
+        assert updated["reasoning_model"] is False
+        assert updated["temperature"] == 0.5
+    finally:
+        manager.close()
+
+
+def test_ai_call_stats_percentiles_and_empty_rate(tmp_path):
+    manager = DBManager(db_path=str(tmp_path / "ai_stats.db"))
+    try:
+        for latency in (100, 200, 300):
+            assert manager.add_ai_call_log(
+                cookie_id="cookie-1", provider="openai", model="m1",
+                latency_ms=latency, success=True,
+            )
+        assert manager.add_ai_call_log(
+            cookie_id="cookie-1", provider="openai", model="m1",
+            success=False, error_type="empty_response",
+        )
+        stats = manager.get_ai_call_stats("cookie-1", days=7)
+        assert stats["total"] == 4
+        assert stats["empty_responses"] == 1
+        assert stats["empty_rate"] == 0.25
+        assert stats["latency_p50_ms"] == 200
+        assert stats["latency_p95_ms"] == 300
+        assert stats["top_failing_models"] == [{"model": "m1", "failures": 1}]
     finally:
         manager.close()

@@ -30,6 +30,27 @@ def _is_bcrypt_hash(stored: str) -> bool:
     return bool(stored) and stored.startswith(('$2a$', '$2b$', '$2y$'))
 
 
+def _earlier_ts(left, right):
+    """取两个时间戳中较早的一个（None 安全，SQLite 时间字符串可直接比较）"""
+    values = [value for value in (left, right) if value]
+    return min(values) if values else None
+
+
+def _later_ts(left, right):
+    """取两个时间戳中较晚的一个（None 安全）"""
+    values = [value for value in (left, right) if value]
+    return max(values) if values else None
+
+
+def _percentile(sorted_values: list, percentile: float) -> int:
+    """按最近秩法计算百分位（输入需已升序排序）。"""
+    if not sorted_values:
+        return 0
+    index = int(round((percentile / 100.0) * (len(sorted_values) - 1)))
+    index = min(max(index, 0), len(sorted_values) - 1)
+    return int(sorted_values[index])
+
+
 def hash_password(password: str) -> str:
     """生成密码哈希：bcrypt 优先，依赖缺失时回退 SHA256"""
     if BCRYPT_AVAILABLE:
@@ -878,6 +899,11 @@ class DBManager:
             logger.error(f"AI 数据库迁移失败（AI 功能可能不可用）: {e}")
 
         try:
+            self._migrate_ai_phase3(cursor)
+        except Exception as e:
+            logger.error(f"AI Phase 3 数据库迁移失败（记忆库功能可能不可用）: {e}")
+
+        try:
             # 检查cards表是否存在image_url列
             cursor.execute("PRAGMA table_info(cards)")
             columns = [column[1] for column in cursor.fetchall()]
@@ -1070,6 +1096,111 @@ class DBManager:
                 logger.info(f"经验库售后标签回填完成: {updated} 条（仅打标签，未删除）")
         except Exception as e:
             logger.warning(f"经验库售后标签回填失败（不影响启动）: {e}")
+
+    def _migrate_ai_phase3(self, cursor):
+        """Phase 3/4：商品 FAQ 聚合、知识库版本、结果归因与记忆健康度。
+
+        迁移原则与 Phase 2 一致：只新增列/表，不删除历史数据；
+        新增列前先备份数据库；已有 6 万条建议通过按需重建 FAQ 统计，
+        不在启动迁移里做全量 Python 计算，避免拖慢启动。
+        """
+        column_migrations = [
+            ('ai_reply_settings', 'banned_words', 'TEXT'),
+            ('ai_reply_settings', 'reasoning_model', 'BOOLEAN DEFAULT 0'),
+            ('ai_reply_settings', 'request_timeout', 'INTEGER DEFAULT 60'),
+            ('ai_reply_settings', 'max_reply_tokens', 'INTEGER DEFAULT 500'),
+            ('ai_reply_settings', 'temperature', 'REAL DEFAULT 0.7'),
+            ('knowledge_suggestions', 'sales_stage', 'TEXT'),
+            ('knowledge_suggestions', 'normalized_question', 'TEXT'),
+            ('knowledge_suggestions', 'ask_count', 'INTEGER DEFAULT 1'),
+            ('knowledge_suggestions', 'last_asked_at', 'TIMESTAMP'),
+            ('knowledge_suggestions', 'merged_into_id', 'INTEGER'),
+            ('item_info', 'kb_version', 'TEXT'),
+            ('item_info', 'kb_source', 'TEXT'),
+        ]
+
+        missing = []
+        for table_name, column_name, column_type in column_migrations:
+            try:
+                if column_name not in self._table_columns(cursor, table_name):
+                    missing.append((table_name, column_name, column_type))
+            except Exception as e:
+                logger.warning(f"检查 {table_name}.{column_name} 失败: {e}")
+
+        if missing:
+            self._backup_database_file("ai_phase3")
+            for table_name, column_name, column_type in missing:
+                try:
+                    cursor.execute(f"ALTER TABLE {table_name} ADD COLUMN {column_name} {column_type}")
+                    logger.info(f"数据库迁移：{table_name} 添加 {column_name}")
+                except Exception as e:
+                    logger.error(f"数据库迁移失败 {table_name}.{column_name}: {e}")
+
+        cursor.execute('''
+        CREATE TABLE IF NOT EXISTS item_faq_stats (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            cookie_id TEXT NOT NULL,
+            item_id TEXT NOT NULL,
+            normalized_question TEXT NOT NULL,
+            question TEXT NOT NULL,
+            suggested_answer TEXT,
+            sales_stage TEXT DEFAULT 'unknown',
+            ask_count INTEGER DEFAULT 1,
+            first_asked_at TIMESTAMP,
+            last_asked_at TIMESTAMP,
+            status TEXT DEFAULT 'pending',
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            UNIQUE(cookie_id, item_id, normalized_question, sales_stage)
+        )
+        ''')
+        cursor.execute('''
+        CREATE INDEX IF NOT EXISTS idx_item_faq_stats_lookup
+        ON item_faq_stats(cookie_id, item_id, sales_stage, ask_count DESC)
+        ''')
+
+        cursor.execute('''
+        CREATE TABLE IF NOT EXISTS conversation_outcomes (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            cookie_id TEXT NOT NULL,
+            chat_id TEXT NOT NULL,
+            user_id TEXT,
+            item_id TEXT,
+            order_id TEXT,
+            order_status TEXT,
+            outcome TEXT DEFAULT 'unknown',
+            amount REAL DEFAULT 0,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            UNIQUE(cookie_id, chat_id, item_id, order_id)
+        )
+        ''')
+        cursor.execute('''
+        CREATE INDEX IF NOT EXISTS idx_conversation_outcomes_lookup
+        ON conversation_outcomes(cookie_id, item_id, outcome)
+        ''')
+
+        cursor.execute('''
+        CREATE TABLE IF NOT EXISTS memory_evolution_state (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            last_run_at TIMESTAMP,
+            last_conversation_id INTEGER,
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+        ''')
+        cursor.execute('''
+        INSERT OR IGNORE INTO memory_evolution_state (id, last_run_at)
+        VALUES (1, NULL)
+        ''')
+
+        cursor.execute('''
+        CREATE INDEX IF NOT EXISTS idx_suggestions_review
+        ON knowledge_suggestions(cookie_id, item_id, status, sales_stage)
+        ''')
+        cursor.execute('''
+        CREATE INDEX IF NOT EXISTS idx_ai_conversations_chat
+        ON ai_conversations(cookie_id, chat_id, created_at)
+        ''')
 
     def _update_cards_table_constraints(self, cursor):
         """更新cards表的CHECK约束以支持image类型"""
@@ -2485,6 +2616,21 @@ class DBManager:
                     if 'fallback_reply' in settings:
                         update_parts.append('fallback_reply = ?')
                         values.append(settings['fallback_reply'].strip() if settings['fallback_reply'] else None)
+                    if 'banned_words' in settings:
+                        update_parts.append('banned_words = ?')
+                        values.append(settings['banned_words'].strip() if settings['banned_words'] else None)
+                    if 'reasoning_model' in settings:
+                        update_parts.append('reasoning_model = ?')
+                        values.append(1 if settings['reasoning_model'] else 0)
+                    if 'request_timeout' in settings:
+                        update_parts.append('request_timeout = ?')
+                        values.append(int(settings['request_timeout']))
+                    if 'max_reply_tokens' in settings:
+                        update_parts.append('max_reply_tokens = ?')
+                        values.append(int(settings['max_reply_tokens']))
+                    if 'temperature' in settings:
+                        update_parts.append('temperature = ?')
+                        values.append(float(settings['temperature']))
 
                     if not update_parts:
                         logger.debug(f"AI回复设置没有变更: {cookie_id}")
@@ -2501,9 +2647,10 @@ class DBManager:
                     INSERT INTO ai_reply_settings
                     (cookie_id, ai_enabled, model_name, api_key, base_url, vision_model_name, vision_api_key, vision_base_url,
                      backup_model_name, backup_api_key, backup_base_url, extra_body_json, fallback_reply,
+                     banned_words, reasoning_model, request_timeout, max_reply_tokens, temperature,
                      max_discount_percent, max_discount_amount, max_bargain_rounds,
                      custom_prompts, updated_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
                     ''', (
                         cookie_id,
                         settings.get('ai_enabled', False),
@@ -2518,6 +2665,11 @@ class DBManager:
                         settings.get('backup_base_url').strip() if settings.get('backup_base_url') else None,
                         settings.get('extra_body_json').strip() if settings.get('extra_body_json') else None,
                         settings.get('fallback_reply').strip() if settings.get('fallback_reply') else None,
+                        settings.get('banned_words').strip() if settings.get('banned_words') else None,
+                        1 if settings.get('reasoning_model') else 0,
+                        int(settings.get('request_timeout', 60)),
+                        int(settings.get('max_reply_tokens', 500)),
+                        float(settings.get('temperature', 0.7)),
                         settings.get('max_discount_percent', 10),
                         settings.get('max_discount_amount', 100),
                         settings.get('max_bargain_rounds', 3),
@@ -2548,6 +2700,7 @@ class DBManager:
                 cursor.execute('''
                 SELECT ai_enabled, model_name, api_key, base_url, vision_model_name, vision_api_key, vision_base_url,
                        backup_model_name, backup_api_key, backup_base_url, extra_body_json, fallback_reply,
+                       banned_words, reasoning_model, request_timeout, max_reply_tokens, temperature,
                        max_discount_percent, max_discount_amount, max_bargain_rounds,
                        custom_prompts
                 FROM ai_reply_settings WHERE cookie_id = ?
@@ -2599,10 +2752,21 @@ class DBManager:
                         'backup_base_url': result[9] or '',
                         'extra_body_json': result[10] or '',
                         'fallback_reply': result[11] or '',
-                        'max_discount_percent': result[12],
-                        'max_discount_amount': result[13],
-                        'max_bargain_rounds': result[14],
-                        'custom_prompts': result[15]
+                        'banned_words': result[12] or '',
+                        'reasoning_model': bool(result[13]),
+                        'request_timeout': int(result[14]) if result[14] else 60,
+                        'max_reply_tokens': int(result[15]) if result[15] else 500,
+                        'temperature': float(result[16]) if result[16] is not None else 0.7,
+                        'max_discount_percent': result[17],
+                        'max_discount_amount': result[18],
+                        'max_bargain_rounds': result[19],
+                        'custom_prompts': result[20],
+                        'config_sources': {
+                            'model_name': 'account' if account_model else 'system',
+                            'api_key': 'account' if account_api_key else 'system',
+                            'base_url': 'account' if account_base_url else 'system',
+                            'vision_model_name': 'account' if account_vision_model else 'system',
+                        },
                     }
                 else:
                     # 账号没有设置，使用系统设置作为默认值
@@ -2619,10 +2783,21 @@ class DBManager:
                         'backup_base_url': '',
                         'extra_body_json': '',
                         'fallback_reply': '',
+                        'banned_words': '',
+                        'reasoning_model': False,
+                        'request_timeout': 60,
+                        'max_reply_tokens': 500,
+                        'temperature': 0.7,
                         'max_discount_percent': 10,
                         'max_discount_amount': 100,
                         'max_bargain_rounds': 3,
-                        'custom_prompts': ''
+                        'custom_prompts': '',
+                        'config_sources': {
+                            'model_name': 'system',
+                            'api_key': 'system',
+                            'base_url': 'system',
+                            'vision_model_name': 'system',
+                        },
                     }
             except Exception as e:
                 logger.error(f"获取AI回复设置失败: {e}")
@@ -2639,10 +2814,21 @@ class DBManager:
                     'backup_base_url': '',
                     'extra_body_json': '',
                     'fallback_reply': '',
+                    'banned_words': '',
+                    'reasoning_model': False,
+                    'request_timeout': 60,
+                    'max_reply_tokens': 500,
+                    'temperature': 0.7,
                     'max_discount_percent': 10,
                     'max_discount_amount': 100,
                     'max_bargain_rounds': 3,
-                    'custom_prompts': ''
+                    'custom_prompts': '',
+                    'config_sources': {
+                        'model_name': 'fallback',
+                        'api_key': 'fallback',
+                        'base_url': 'fallback',
+                        'vision_model_name': 'fallback',
+                    },
                 }
 
     def get_all_ai_reply_settings(self) -> Dict[str, dict]:
@@ -4020,14 +4206,25 @@ class DBManager:
                 return False
 
     def add_strategy_template(self, cookie_id: str, customer_type: str, strategy_text: str) -> bool:
-        """新增策略模板（AI进化生成的新策略）"""
+        """新增策略模板（AI进化生成）；相同文本已存在时不重复写入。"""
+        text = str(strategy_text or '').strip()
+        if not text:
+            return False
         with self.lock:
             try:
                 cursor = self.conn.cursor()
                 cursor.execute('''
+                SELECT 1 FROM strategy_templates
+                WHERE cookie_id = ? AND customer_type = ?
+                  AND TRIM(strategy_text) = ?
+                LIMIT 1
+                ''', (cookie_id, customer_type, text))
+                if cursor.fetchone():
+                    return True
+                cursor.execute('''
                 INSERT INTO strategy_templates (cookie_id, customer_type, strategy_text)
                 VALUES (?, ?, ?)
-                ''', (cookie_id, customer_type, strategy_text))
+                ''', (cookie_id, customer_type, text))
                 self.conn.commit()
                 return True
             except Exception as e:
@@ -4097,14 +4294,28 @@ class DBManager:
     def add_lesson(self, cookie_id: str, item_id: str, lesson_text: str,
                    category: str, source_conversation_ids: str,
                    customer_type: str = None, sales_stage: str = None) -> bool:
-        """添加经验（可带售前/售后阶段标签）"""
+        """添加经验（可带售前/售后阶段标签）；相同经验不重复写入。"""
+        text = str(lesson_text or '').strip()
+        if not text:
+            return False
         with self.lock:
             try:
                 cursor = self.conn.cursor()
                 cursor.execute('''
+                SELECT lesson_text FROM agent_lessons
+                WHERE cookie_id = ? AND COALESCE(item_id, '') = COALESCE(?, '')
+                  AND COALESCE(sales_stage, '') = COALESCE(?, '')
+                ORDER BY created_at DESC LIMIT 50
+                ''', (cookie_id, item_id, sales_stage))
+                folded = text.casefold()
+                for (existing_text,) in cursor.fetchall():
+                    candidate = str(existing_text or '').strip().casefold()
+                    if candidate == folded or (candidate and (candidate in folded or folded in candidate)):
+                        return True
+                cursor.execute('''
                 INSERT INTO agent_lessons (cookie_id, item_id, lesson_text, category, customer_type, source_conversation_ids, sales_stage)
                 VALUES (?, ?, ?, ?, ?, ?, ?)
-                ''', (cookie_id, item_id, lesson_text, category, customer_type, source_conversation_ids, sales_stage))
+                ''', (cookie_id, item_id, text, category, customer_type, source_conversation_ids, sales_stage))
                 self.conn.commit()
                 return True
             except Exception as e:
@@ -4117,35 +4328,73 @@ class DBManager:
             try:
                 cursor = self.conn.cursor()
                 cursor.execute('''
-                SELECT id, item_id, question, suggested_answer, created_at
+                SELECT id, item_id, question, suggested_answer, created_at,
+                       COALESCE(sales_stage, 'unknown'), COALESCE(ask_count, 1), last_asked_at
                 FROM knowledge_suggestions
                 WHERE cookie_id = ? AND status = 'pending'
-                ORDER BY created_at DESC LIMIT ?
+                ORDER BY COALESCE(ask_count, 1) DESC, created_at DESC LIMIT ?
                 ''', (cookie_id, limit))
                 return [{'id': r[0], 'item_id': r[1], 'question': r[2],
-                         'suggested_answer': r[3], 'created_at': r[4]} for r in cursor.fetchall()]
+                         'suggested_answer': r[3], 'created_at': r[4],
+                         'sales_stage': r[5], 'ask_count': r[6], 'last_asked_at': r[7]}
+                        for r in cursor.fetchall()]
             except Exception as e:
                 logger.error(f"获取知识库建议失败: {e}")
                 return []
 
     def add_suggestion(self, cookie_id: str, item_id: str, question: str,
-                       suggested_answer: str, source_conversation_ids: str) -> bool:
-        """添加知识库建议"""
+                       suggested_answer: str, source_conversation_ids: str,
+                       sales_stage: str = None) -> bool:
+        """添加知识库建议；同一商品/阶段下的相似问法合并为一条并累加提问次数。"""
+        from utils.faq_utils import normalize_question, question_similarity
+
+        normalized = normalize_question(question)
+        stage = (sales_stage or 'unknown').strip().lower()
+        if stage not in ('pre_sale', 'post_sale', 'refund', 'unknown'):
+            stage = 'unknown'
         with self.lock:
             try:
                 cursor = self.conn.cursor()
                 cursor.execute('''
-                INSERT INTO knowledge_suggestions (cookie_id, item_id, question, suggested_answer, source_conversation_ids)
-                VALUES (?, ?, ?, ?, ?)
-                ''', (cookie_id, item_id, question, suggested_answer, source_conversation_ids))
+                SELECT id, COALESCE(normalized_question, question), question
+                FROM knowledge_suggestions
+                WHERE cookie_id = ? AND item_id = ? AND status = 'pending'
+                  AND COALESCE(sales_stage, 'unknown') = ?
+                ORDER BY COALESCE(last_asked_at, created_at) DESC LIMIT 100
+                ''', (cookie_id, item_id, stage))
+                for row in cursor.fetchall():
+                    candidate = normalize_question(row[1])
+                    if candidate == normalized or question_similarity(candidate, normalized) >= 0.9:
+                        cursor.execute('''
+                        UPDATE knowledge_suggestions
+                        SET ask_count = COALESCE(ask_count, 1) + 1,
+                            normalized_question = ?,
+                            last_asked_at = CURRENT_TIMESTAMP
+                        WHERE id = ?
+                        ''', (normalized, row[0]))
+                        self.conn.commit()
+                        self.upsert_faq_stat(cookie_id, item_id, question,
+                                             suggested_answer, stage, status='pending')
+                        return True
+
+                cursor.execute('''
+                INSERT INTO knowledge_suggestions
+                (cookie_id, item_id, question, suggested_answer, source_conversation_ids,
+                 sales_stage, normalized_question, ask_count, last_asked_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, 1, CURRENT_TIMESTAMP)
+                ''', (cookie_id, item_id, question, suggested_answer,
+                      source_conversation_ids, stage, normalized))
                 self.conn.commit()
+                self.upsert_faq_stat(cookie_id, item_id, question,
+                                     suggested_answer, stage, status='pending')
                 return True
             except Exception as e:
                 logger.error(f"添加知识库建议失败: {e}")
+                self.conn.rollback()
                 return False
 
     def update_suggestion_status(self, suggestion_id: int, status: str) -> bool:
-        """更新建议状态（approved/rejected）"""
+        """更新建议状态（approved/rejected），并同步 FAQ 统计状态"""
         with self.lock:
             try:
                 cursor = self.conn.cursor()
@@ -4153,14 +4402,41 @@ class DBManager:
                 UPDATE knowledge_suggestions SET status = ?, reviewed_at = CURRENT_TIMESTAMP
                 WHERE id = ?
                 ''', (status, suggestion_id))
+                if cursor.rowcount == 0:
+                    self.conn.rollback()
+                    return False
+                cursor.execute('''
+                SELECT cookie_id, item_id, COALESCE(normalized_question, question),
+                       COALESCE(sales_stage, 'unknown')
+                FROM knowledge_suggestions WHERE id = ?
+                ''', (suggestion_id,))
+                row = cursor.fetchone()
+                if row:
+                    from utils.faq_utils import normalize_question
+
+                    cursor.execute('''
+                    UPDATE item_faq_stats SET status = ?, updated_at = CURRENT_TIMESTAMP
+                    WHERE cookie_id = ? AND item_id = ?
+                      AND normalized_question = ? AND sales_stage = ?
+                    ''', (status, row[0], row[1], normalize_question(row[2]), row[3]))
                 self.conn.commit()
-                return cursor.rowcount > 0
+                return True
             except Exception as e:
                 logger.error(f"更新建议状态失败: {e}")
+                self.conn.rollback()
                 return False
 
-    def get_recent_conversations(self, since_timestamp: str, limit: int = 50) -> List[Dict]:
-        """获取指定时间之后的对话记录（按chat_id分组）"""
+    def get_recent_conversations(self, since_timestamp: str, limit: int = 50,
+                                 after_id: int = 0) -> List[Dict]:
+        """获取指定游标之后的对话记录。
+
+        时间戳只精确到秒，同一秒内可能有多条消息，因此额外使用自增 id
+        做游标，避免分页边界漏数据；after_id=0 时保持旧的纯时间过滤行为。
+        """
+        try:
+            cursor_id = max(0, int(after_id or 0))
+        except (TypeError, ValueError):
+            cursor_id = 0
         with self.lock:
             try:
                 cursor = self.conn.cursor()
@@ -4169,9 +4445,9 @@ class DBManager:
                     SELECT id, cookie_id, chat_id, user_id, item_id, role, content, intent,
                            created_at, sales_stage
                     FROM ai_conversations
-                    WHERE created_at > ?
-                    ORDER BY created_at ASC LIMIT ?
-                    ''', (since_timestamp, limit))
+                    WHERE created_at > ? OR (created_at = ? AND id > ?)
+                    ORDER BY created_at ASC, id ASC LIMIT ?
+                    ''', (since_timestamp, since_timestamp, cursor_id, limit))
                     rows = cursor.fetchall()
                     return [{'id': r[0], 'cookie_id': r[1], 'chat_id': r[2], 'user_id': r[3],
                              'item_id': r[4], 'role': r[5], 'content': r[6], 'intent': r[7],
@@ -4183,9 +4459,9 @@ class DBManager:
                     cursor.execute('''
                     SELECT id, cookie_id, chat_id, user_id, item_id, role, content, intent, created_at
                     FROM ai_conversations
-                    WHERE created_at > ?
-                    ORDER BY created_at ASC LIMIT ?
-                    ''', (since_timestamp, limit))
+                    WHERE created_at > ? OR (created_at = ? AND id > ?)
+                    ORDER BY created_at ASC, id ASC LIMIT ?
+                    ''', (since_timestamp, since_timestamp, cursor_id, limit))
                     rows = cursor.fetchall()
                     return [{'id': r[0], 'cookie_id': r[1], 'chat_id': r[2], 'user_id': r[3],
                              'item_id': r[4], 'role': r[5], 'content': r[6], 'intent': r[7],
@@ -4311,21 +4587,52 @@ class DBManager:
                     'success': success,
                     'failure': failure,
                     'empty_responses': int(row[3] or 0),
+                    'empty_rate': round((int(row[3] or 0) / total), 4) if total else 0.0,
                     'success_rate': round(success / total, 4) if total else 0.0,
                     'avg_latency_ms': int(row[4] or 0),
                     'avg_prompt_tokens': int(row[5] or 0),
                     'avg_completion_tokens': int(row[6] or 0),
                     'avg_reasoning_tokens': int(row[7] or 0),
+                    'latency_p50_ms': 0,
+                    'latency_p95_ms': 0,
                     'by_provider': {},
                     'by_stage': {},
+                    'by_model': {},
+                    'top_failing_models': [],
                     'by_error': {},
                 }
+
+                cursor.execute(f'''
+                SELECT latency_ms FROM ai_call_logs
+                WHERE {base_cond} AND success = 1 AND latency_ms > 0
+                ORDER BY created_at DESC LIMIT 5000
+                ''', tuple(params))
+                latencies = sorted(int(item[0]) for item in cursor.fetchall())
+                if latencies:
+                    result['latency_p50_ms'] = _percentile(latencies, 50)
+                    result['latency_p95_ms'] = _percentile(latencies, 95)
 
                 cursor.execute(f'''
                 SELECT provider, COUNT(*) FROM ai_call_logs
                 WHERE {base_cond} GROUP BY provider ORDER BY COUNT(*) DESC
                 ''', tuple(params))
                 result['by_provider'] = {str(r[0] or 'unknown'): r[1] for r in cursor.fetchall()}
+
+                cursor.execute(f'''
+                SELECT COALESCE(model, 'unknown'), COUNT(*) FROM ai_call_logs
+                WHERE {base_cond} GROUP BY COALESCE(model, 'unknown') ORDER BY COUNT(*) DESC
+                LIMIT 10
+                ''', tuple(params))
+                result['by_model'] = {str(r[0]): r[1] for r in cursor.fetchall()}
+
+                cursor.execute(f'''
+                SELECT COALESCE(model, 'unknown'), COUNT(*) FROM ai_call_logs
+                WHERE {base_cond} AND success = 0 GROUP BY COALESCE(model, 'unknown')
+                ORDER BY COUNT(*) DESC LIMIT 5
+                ''', tuple(params))
+                result['top_failing_models'] = [
+                    {'model': str(r[0]), 'failures': int(r[1])} for r in cursor.fetchall()
+                ]
 
                 cursor.execute(f'''
                 SELECT COALESCE(sales_stage, 'unknown'), COUNT(*) FROM ai_call_logs
@@ -4344,9 +4651,11 @@ class DBManager:
                 logger.error(f"获取 AI 调用统计失败: {e}")
                 return {
                     'days': days, 'total': 0, 'success': 0, 'failure': 0,
-                    'empty_responses': 0, 'success_rate': 0.0, 'avg_latency_ms': 0,
+                    'empty_responses': 0, 'empty_rate': 0.0, 'success_rate': 0.0,
+                    'avg_latency_ms': 0, 'latency_p50_ms': 0, 'latency_p95_ms': 0,
                     'avg_prompt_tokens': 0, 'avg_completion_tokens': 0,
-                    'avg_reasoning_tokens': 0, 'by_provider': {}, 'by_stage': {}, 'by_error': {},
+                    'avg_reasoning_tokens': 0, 'by_provider': {}, 'by_stage': {},
+                    'by_model': {}, 'top_failing_models': [], 'by_error': {},
                 }
 
     def get_recent_ai_call_failures(self, cookie_id: str = None, limit: int = 20) -> List[Dict]:
@@ -4373,6 +4682,553 @@ class DBManager:
             except Exception as e:
                 logger.debug(f"获取 AI 失败记录失败: {e}")
                 return []
+
+    # ==================== Phase 3: 商品记忆库 / FAQ / 结果归因 ====================
+
+    def upsert_faq_stat(self, cookie_id: str, item_id: str, question: str,
+                        suggested_answer: str = None, sales_stage: str = None,
+                        status: str = 'pending', increment: bool = True) -> bool:
+        """写入/累加一条商品 FAQ 统计（按归一化问题 + 阶段去重）"""
+        if not cookie_id or not item_id or not str(question or '').strip():
+            return False
+        from utils.faq_utils import normalize_question
+
+        normalized = normalize_question(question)
+        if not normalized:
+            return False
+        stage = (sales_stage or 'unknown').strip().lower()
+        if stage not in ('pre_sale', 'post_sale', 'refund', 'unknown'):
+            stage = 'unknown'
+        answer = (suggested_answer or '').strip() or None
+        try:
+            with self.lock:
+                cursor = self.conn.cursor()
+                cursor.execute('''
+                INSERT INTO item_faq_stats
+                (cookie_id, item_id, normalized_question, question, suggested_answer,
+                 sales_stage, ask_count, first_asked_at, last_asked_at, status)
+                VALUES (?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, ?)
+                ON CONFLICT(cookie_id, item_id, normalized_question, sales_stage) DO UPDATE SET
+                    question = excluded.question,
+                    suggested_answer = COALESCE(NULLIF(excluded.suggested_answer, ''), item_faq_stats.suggested_answer),
+                    ask_count = item_faq_stats.ask_count + ?,
+                    last_asked_at = CURRENT_TIMESTAMP,
+                    status = CASE WHEN item_faq_stats.status = 'approved' THEN 'approved' ELSE excluded.status END,
+                    updated_at = CURRENT_TIMESTAMP
+                ''', (cookie_id, item_id, normalized, str(question).strip()[:500], answer,
+                      stage, 1 if increment else 1, status, 1 if increment else 0))
+                self.conn.commit()
+                return True
+        except Exception as e:
+            logger.debug(f"写入 FAQ 统计失败: {e}")
+            return False
+
+    def rebuild_faq_stats(self, cookie_id: str = None) -> Dict:
+        """从知识库建议重建 FAQ 统计（可重复执行，按归一化问题合并问法）"""
+        from utils.faq_utils import normalize_question
+
+        scope = " WHERE cookie_id = ?" if cookie_id else ""
+        params: Tuple = (cookie_id,) if cookie_id else ()
+        with self.lock:
+            try:
+                cursor = self.conn.cursor()
+                cursor.execute(f'''
+                SELECT cookie_id, item_id, question, suggested_answer, sales_stage,
+                       status, ask_count, created_at, last_asked_at
+                FROM knowledge_suggestions{scope}
+                ''', params)
+                suggestions = cursor.fetchall()
+                cursor.execute(f'''
+                SELECT cookie_id, item_id, normalized_question, question, suggested_answer,
+                       sales_stage, ask_count, first_asked_at, last_asked_at, status
+                FROM item_faq_stats{scope}
+                ''', params)
+                existing_rows = cursor.fetchall()
+
+                aggregated: Dict[tuple, Dict] = {}
+                status_priority = {'rejected': 1, 'pending': 2, 'approved': 3}
+
+                def merged(key, row, source):
+                    current = aggregated.get(key)
+                    if current is None:
+                        current = {
+                            'question': str(row.get('question') or '').strip(),
+                            'answer': str(row.get('answer') or '').strip(),
+                            'ask_count': 0,
+                            'status': 'rejected',
+                            'first_asked_at': row.get('first_asked_at'),
+                            'last_asked_at': row.get('last_asked_at'),
+                            'suggestion_count': 0,
+                        }
+                        aggregated[key] = current
+                    else:
+                        if not current['question'] and row.get('question'):
+                            current['question'] = str(row['question']).strip()
+                        if row.get('answer') and not current['answer']:
+                            current['answer'] = str(row['answer']).strip()
+                        current['first_asked_at'] = _earlier_ts(current['first_asked_at'], row.get('first_asked_at'))
+                        current['last_asked_at'] = _later_ts(current['last_asked_at'], row.get('last_asked_at'))
+                    row_status = str(row.get('status') or 'pending').lower()
+                    if row_status not in status_priority:
+                        row_status = 'pending'
+                    if status_priority[row_status] > status_priority[current['status']]:
+                        current['status'] = row_status
+                    if source == 'suggestion':
+                        current['suggestion_count'] += int(row.get('ask_count') or 1)
+                        if row_status == 'approved':
+                            current['answer'] = str(row.get('answer') or current['answer']).strip()
+                    else:
+                        current['ask_count'] = max(current['ask_count'], int(row.get('ask_count') or 1))
+                    return current
+
+                key_fields = ('cookie_id', 'item_id', 'question', 'answer', 'sales_stage',
+                              'ask_count', 'first_asked_at', 'last_asked_at', 'status')
+                for row in suggestions:
+                    normalized = normalize_question(row[2])
+                    if not normalized:
+                        continue
+                    stage = str(row[4] or 'unknown').lower()
+                    key = (row[0], row[1], normalized, stage)
+                    merged(key, dict(zip(key_fields, (
+                        row[0], row[1], row[2], row[3], row[4], row[6], row[7], row[8],
+                        str(row[5] or 'pending').lower(),
+                    ))), 'suggestion')
+
+                for row in existing_rows:
+                    stage = str(row[5] or 'unknown').lower()
+                    key = (row[0], row[1], row[2], stage)
+                    merged(key, {
+                        'question': row[3], 'answer': row[4], 'ask_count': row[6],
+                        'first_asked_at': row[7], 'last_asked_at': row[8], 'status': row[9],
+                    }, 'existing')
+
+                if cookie_id:
+                    cursor.execute("DELETE FROM item_faq_stats WHERE cookie_id = ?", (cookie_id,))
+                else:
+                    cursor.execute("DELETE FROM item_faq_stats")
+                payload = []
+                for (cid, item_id, normalized, stage), value in aggregated.items():
+                    ask_count = max(value['suggestion_count'], value['ask_count'], 1)
+                    payload.append((
+                        cid, item_id, normalized, value['question'][:500],
+                        value['answer'][:2000] or None, stage, ask_count,
+                        value['first_asked_at'], value['last_asked_at'], value['status'],
+                    ))
+                cursor.executemany('''
+                INSERT INTO item_faq_stats
+                (cookie_id, item_id, normalized_question, question, suggested_answer,
+                 sales_stage, ask_count, first_asked_at, last_asked_at, status)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ''', payload)
+                self.conn.commit()
+                return {
+                    'items': len({(key[0], key[1]) for key in aggregated}),
+                    'questions': len(aggregated),
+                    'suggestions': len(suggestions),
+                    'inserted': len(payload),
+                }
+            except Exception as e:
+                logger.error(f"重建 FAQ 统计失败: {e}")
+                self.conn.rollback()
+                return {'items': 0, 'questions': 0, 'suggestions': 0, 'inserted': 0, 'error': str(e)}
+
+    def get_faq_stats(self, cookie_id: str, item_id: str = None,
+                      sales_stage: str = None, status: str = None,
+                      limit: int = 100, offset: int = 0) -> List[Dict]:
+        """查询商品 FAQ 统计（按提问次数降序）"""
+        cond = ["cookie_id = ?"]
+        params: List = [cookie_id]
+        if item_id:
+            cond.append("item_id = ?")
+            params.append(item_id)
+        if sales_stage:
+            cond.append("sales_stage = ?")
+            params.append(sales_stage)
+        if status:
+            cond.append("status = ?")
+            params.append(status)
+        params.extend([max(1, int(limit)), max(0, int(offset))])
+        with self.lock:
+            try:
+                cursor = self.conn.cursor()
+                cursor.execute(f'''
+                SELECT id, item_id, question, suggested_answer, sales_stage, ask_count,
+                       first_asked_at, last_asked_at, status, normalized_question
+                FROM item_faq_stats
+                WHERE {' AND '.join(cond)}
+                ORDER BY ask_count DESC, last_asked_at DESC
+                LIMIT ? OFFSET ?
+                ''', tuple(params))
+                cols = ['id', 'item_id', 'question', 'suggested_answer', 'sales_stage',
+                        'ask_count', 'first_asked_at', 'last_asked_at', 'status',
+                        'normalized_question']
+                return [dict(zip(cols, row)) for row in cursor.fetchall()]
+            except Exception as e:
+                logger.error(f"获取 FAQ 统计失败: {e}")
+                return []
+
+    def get_memory_items(self, cookie_id: str, limit: int = 200) -> List[Dict]:
+        """列出账号下的商品及记忆库概况（建议数、FAQ 数、提问次数）"""
+        with self.lock:
+            try:
+                cursor = self.conn.cursor()
+                cursor.execute('''
+                SELECT item_id, item_title, item_price, knowledge_base, kb_version,
+                       kb_updated_at, updated_at
+                FROM item_info WHERE cookie_id = ?
+                ORDER BY updated_at DESC LIMIT ?
+                ''', (cookie_id, max(1, int(limit))))
+                items = []
+                for row in cursor.fetchall():
+                    items.append({
+                        'item_id': row[0],
+                        'item_title': row[1] or '',
+                        'item_price': row[2] or '',
+                        'kb_version': row[4] or '',
+                        'kb_updated_at': row[5],
+                        'updated_at': row[6],
+                        'has_knowledge_base': bool(str(row[3] or '').strip()),
+                        'kb_chars': len(str(row[3] or '')),
+                        'pending_count': 0,
+                        'approved_count': 0,
+                        'faq_count': 0,
+                        'ask_count': 0,
+                    })
+                if not items:
+                    return []
+                by_id = {item['item_id']: item for item in items}
+                cursor.execute('''
+                SELECT item_id, status, COUNT(*) FROM knowledge_suggestions
+                WHERE cookie_id = ? GROUP BY item_id, status
+                ''', (cookie_id,))
+                for item_id, status, count in cursor.fetchall():
+                    item = by_id.get(item_id)
+                    if not item:
+                        continue
+                    if status == 'pending':
+                        item['pending_count'] = count
+                    elif status == 'approved':
+                        item['approved_count'] = count
+                cursor.execute('''
+                SELECT item_id, COUNT(*), COALESCE(SUM(ask_count), 0)
+                FROM item_faq_stats WHERE cookie_id = ? GROUP BY item_id
+                ''', (cookie_id,))
+                for item_id, faq_count, ask_count in cursor.fetchall():
+                    item = by_id.get(item_id)
+                    if item:
+                        item['faq_count'] = faq_count
+                        item['ask_count'] = ask_count
+                return items
+            except Exception as e:
+                logger.error(f"获取商品记忆库列表失败: {e}")
+                return []
+
+    def get_memory_health(self, cookie_id: str, days: int = 30) -> Dict:
+        """记忆库健康度：待审核积压、FAQ 覆盖、近 30 天转化/退款。"""
+        window = f'-{max(1, int(days))} days'
+        with self.lock:
+            try:
+                cursor = self.conn.cursor()
+                cursor.execute('''
+                SELECT status, COUNT(*) FROM knowledge_suggestions
+                WHERE cookie_id = ? GROUP BY status
+                ''', (cookie_id,))
+                status_counts = {str(row[0] or 'unknown'): int(row[1]) for row in cursor.fetchall()}
+
+                cursor.execute('''
+                SELECT COUNT(*) FROM knowledge_suggestions
+                WHERE cookie_id = ? AND status = 'pending'
+                  AND COALESCE(last_asked_at, created_at) < datetime('now', '-14 days')
+                ''', (cookie_id,))
+                stale_pending = int((cursor.fetchone() or [0])[0] or 0)
+
+                cursor.execute('''
+                SELECT COUNT(*), COALESCE(SUM(ask_count), 0),
+                       SUM(CASE WHEN sales_stage = 'pre_sale' THEN 1 ELSE 0 END),
+                       SUM(CASE WHEN sales_stage IN ('post_sale', 'refund') THEN 1 ELSE 0 END)
+                FROM item_faq_stats WHERE cookie_id = ?
+                ''', (cookie_id,))
+                faq_row = cursor.fetchone() or (0, 0, 0, 0)
+
+                cursor.execute('''
+                SELECT COUNT(*), SUM(CASE WHEN COALESCE(knowledge_base, '') <> '' THEN 1 ELSE 0 END)
+                FROM item_info WHERE cookie_id = ?
+                ''', (cookie_id,))
+                item_row = cursor.fetchone() or (0, 0)
+
+                cursor.execute('''
+                SELECT outcome, COUNT(*) FROM conversation_outcomes
+                WHERE cookie_id = ? AND COALESCE(updated_at, created_at) >= datetime('now', ?)
+                GROUP BY outcome
+                ''', (cookie_id, window))
+                outcomes = {str(row[0] or 'unknown'): int(row[1]) for row in cursor.fetchall()}
+
+                cursor.execute('''
+                SELECT last_run_at, last_conversation_id, updated_at
+                FROM memory_evolution_state WHERE id = 1
+                ''')
+                cursor_row = cursor.fetchone()
+
+                total_items = int(item_row[0] or 0)
+                return {
+                    'days': days,
+                    'items': total_items,
+                    'items_with_kb': int(item_row[1] or 0),
+                    'kb_coverage': round((int(item_row[1] or 0) / total_items), 4) if total_items else 0.0,
+                    'pending_suggestions': status_counts.get('pending', 0),
+                    'approved_suggestions': status_counts.get('approved', 0),
+                    'rejected_suggestions': status_counts.get('rejected', 0),
+                    'stale_pending': stale_pending,
+                    'faq_questions': int(faq_row[0] or 0),
+                    'faq_asks': int(faq_row[1] or 0),
+                    'faq_pre_sale': int(faq_row[2] or 0),
+                    'faq_after_sale': int(faq_row[3] or 0),
+                    'outcomes': outcomes,
+                    'last_evolution_at': cursor_row[0] if cursor_row else None,
+                    'outcome_days': days,
+                }
+            except Exception as e:
+                logger.error(f"获取记忆库健康度失败: {e}")
+                return {}
+
+    def record_conversation_outcome(self, cookie_id: str, chat_id: str,
+                                    outcome: str, item_id: str = None,
+                                    user_id: str = None, order_id: str = None,
+                                    order_status: str = None, amount: float = 0) -> bool:
+        """记录会话结果（成交/退款/未成交），退款状态优先级最高。
+
+        订单状态归因通常没有 chat_id，此时以 order_id 作为幂等键；
+        chat_id 与 order_id 至少提供一个，避免把所有订单合并成一条记录。
+        """
+        if not cookie_id or not outcome or not (chat_id or order_id):
+            return False
+        outcome = outcome.strip().lower()
+        if outcome not in ('converted', 'refund', 'no_deal', 'unknown'):
+            return False
+        try:
+            with self.lock:
+                cursor = self.conn.cursor()
+                cursor.execute('''
+                INSERT INTO conversation_outcomes
+                (cookie_id, chat_id, user_id, item_id, order_id, order_status, outcome, amount)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(cookie_id, chat_id, item_id, order_id) DO UPDATE SET
+                    outcome = CASE
+                        WHEN conversation_outcomes.outcome = 'refund' AND excluded.outcome <> 'refund'
+                        THEN 'refund' ELSE excluded.outcome END,
+                    order_status = COALESCE(excluded.order_status, conversation_outcomes.order_status),
+                    amount = CASE WHEN excluded.amount > 0 THEN excluded.amount ELSE conversation_outcomes.amount END,
+                    updated_at = CURRENT_TIMESTAMP
+                ''', (cookie_id, chat_id or '', user_id, item_id or '', order_id or '',
+                      order_status, outcome, float(amount or 0)))
+                self.conn.commit()
+                return True
+        except Exception as e:
+            logger.debug(f"记录会话结果失败: {e}")
+            return False
+
+    def get_conversation_funnel(self, cookie_id: str, days: int = 30) -> Dict:
+        """会话漏斗：售前咨询 → 成交 → 退款，并给出转化率/退款率。"""
+        window = f'-{max(1, int(days))} days'
+        with self.lock:
+            try:
+                cursor = self.conn.cursor()
+                cursor.execute('''
+                SELECT outcome, COUNT(*) FROM conversation_outcomes
+                WHERE cookie_id = ? AND COALESCE(updated_at, created_at) >= datetime('now', ?)
+                GROUP BY outcome
+                ''', (cookie_id, window))
+                counts = {str(row[0] or 'unknown'): int(row[1]) for row in cursor.fetchall()}
+                converted = counts.get('converted', 0)
+                refund = counts.get('refund', 0)
+                total = sum(counts.values())
+                return {
+                    'days': days,
+                    'total': total,
+                    'converted': converted,
+                    'refund': refund,
+                    'no_deal': counts.get('no_deal', 0),
+                    'unknown': counts.get('unknown', 0),
+                    'conversion_rate': round(converted / total, 4) if total else 0.0,
+                    'refund_rate': round(refund / converted, 4) if converted else 0.0,
+                }
+            except Exception as e:
+                logger.error(f"获取会话漏斗失败: {e}")
+                return {'days': days, 'total': 0, 'converted': 0, 'refund': 0,
+                        'no_deal': 0, 'unknown': 0, 'conversion_rate': 0.0, 'refund_rate': 0.0}
+
+    def get_strategy_leaderboard(self, cookie_id: str, limit: int = 20) -> List[Dict]:
+        """策略效果排行（成交次数、失败次数、有效分）"""
+        with self.lock:
+            try:
+                cursor = self.conn.cursor()
+                cursor.execute('''
+                SELECT customer_type, strategy_text, success_count, fail_count,
+                       effectiveness_score, is_active, updated_at
+                FROM strategy_templates
+                WHERE cookie_id = ?
+                ORDER BY effectiveness_score DESC, success_count DESC
+                LIMIT ?
+                ''', (cookie_id, max(1, int(limit))))
+                cols = ['customer_type', 'strategy_text', 'success_count', 'fail_count',
+                        'effectiveness_score', 'is_active', 'updated_at']
+                return [dict(zip(cols, row)) for row in cursor.fetchall()]
+            except Exception as e:
+                logger.error(f"获取策略排行失败: {e}")
+                return []
+
+    def get_knowledge_suggestions(self, cookie_id: str, item_id: str = None,
+                                  status: str = None, sales_stage: str = None,
+                                  limit: int = 100, offset: int = 0) -> List[Dict]:
+        """分页查询知识库建议（支持商品/状态/阶段过滤）"""
+        cond = ["cookie_id = ?"]
+        params: List = [cookie_id]
+        if item_id:
+            cond.append("item_id = ?")
+            params.append(item_id)
+        if status:
+            cond.append("status = ?")
+            params.append(status)
+        if sales_stage:
+            cond.append("COALESCE(sales_stage, 'unknown') = ?")
+            params.append(sales_stage)
+        params.extend([max(1, int(limit)), max(0, int(offset))])
+        with self.lock:
+            try:
+                cursor = self.conn.cursor()
+                cursor.execute(f'''
+                SELECT id, item_id, question, suggested_answer, sales_stage,
+                       COALESCE(ask_count, 1), last_asked_at, created_at, status
+                FROM knowledge_suggestions
+                WHERE {' AND '.join(cond)}
+                ORDER BY COALESCE(last_asked_at, created_at) DESC
+                LIMIT ? OFFSET ?
+                ''', tuple(params))
+                cols = ['id', 'item_id', 'question', 'suggested_answer', 'sales_stage',
+                        'ask_count', 'last_asked_at', 'created_at', 'status']
+                return [dict(zip(cols, row)) for row in cursor.fetchall()]
+            except Exception as e:
+                logger.error(f"获取知识库建议列表失败: {e}")
+                return []
+
+    def get_knowledge_suggestion(self, suggestion_id: int) -> Optional[Dict]:
+        """按 ID 获取单条建议"""
+        with self.lock:
+            try:
+                cursor = self.conn.cursor()
+                cursor.execute('''
+                SELECT id, cookie_id, item_id, question, suggested_answer, status,
+                       sales_stage, COALESCE(ask_count, 1), normalized_question
+                FROM knowledge_suggestions WHERE id = ?
+                ''', (suggestion_id,))
+                row = cursor.fetchone()
+                if not row:
+                    return None
+                cols = ['id', 'cookie_id', 'item_id', 'question', 'suggested_answer',
+                        'status', 'sales_stage', 'ask_count', 'normalized_question']
+                return dict(zip(cols, row))
+            except Exception as e:
+                logger.debug(f"获取知识库建议失败: {e}")
+                return None
+
+    def batch_update_suggestion_status(self, suggestion_ids: List[int], status: str) -> int:
+        """批量审核建议，返回更新条数；同步 FAQ 统计状态。"""
+        ids = [int(sid) for sid in suggestion_ids if str(sid).strip().isdigit()]
+        if not ids or status not in ('approved', 'rejected', 'pending'):
+            return 0
+        with self.lock:
+            try:
+                cursor = self.conn.cursor()
+                placeholders = ','.join('?' for _ in ids)
+                cursor.execute(f'''
+                UPDATE knowledge_suggestions
+                SET status = ?, reviewed_at = CURRENT_TIMESTAMP
+                WHERE id IN ({placeholders})
+                ''', (status, *ids))
+                updated = cursor.rowcount
+                cursor.execute(f'''
+                SELECT cookie_id, item_id, COALESCE(normalized_question, question), sales_stage
+                FROM knowledge_suggestions WHERE id IN ({placeholders})
+                ''', tuple(ids))
+                from utils.faq_utils import normalize_question
+
+                for cookie_id, item_id, question, stage in cursor.fetchall():
+                    normalized = normalize_question(question)
+                    if not normalized:
+                        continue
+                    cursor.execute('''
+                    UPDATE item_faq_stats SET status = ?, updated_at = CURRENT_TIMESTAMP
+                    WHERE cookie_id = ? AND item_id = ?
+                      AND normalized_question = ? AND sales_stage = ?
+                    ''', (status, cookie_id, item_id, normalized, stage or 'unknown'))
+                self.conn.commit()
+                return updated
+            except Exception as e:
+                logger.error(f"批量审核建议失败: {e}")
+                self.conn.rollback()
+                return 0
+
+    def update_item_knowledge_base(self, cookie_id: str, item_id: str, text: str,
+                                   version: str = None, source: str = 'generated') -> bool:
+        """发布商品知识库（写入版本号与来源，保留历史字段）"""
+        with self.lock:
+            try:
+                cursor = self.conn.cursor()
+                cursor.execute('''
+                UPDATE item_info
+                SET knowledge_base = ?, kb_version = ?, kb_source = ?,
+                    kb_updated_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
+                WHERE cookie_id = ? AND item_id = ?
+                ''', ((text or '')[:20000], version, source, cookie_id, item_id))
+                self.conn.commit()
+                return cursor.rowcount > 0
+            except Exception as e:
+                logger.error(f"发布商品知识库失败: {e}")
+                self.conn.rollback()
+                return False
+
+    def get_memory_evolution_cursor(self) -> Dict:
+        """读取记忆进化游标（跨重启增量处理）"""
+        with self.lock:
+            try:
+                cursor = self.conn.cursor()
+                cursor.execute('''
+                SELECT last_run_at, last_conversation_id FROM memory_evolution_state WHERE id = 1
+                ''')
+                row = cursor.fetchone()
+                if not row:
+                    return {'last_run_at': '1970-01-01 00:00:00', 'last_conversation_id': None}
+                return {
+                    'last_run_at': row[0] or '1970-01-01 00:00:00',
+                    'last_conversation_id': row[1],
+                }
+            except Exception as e:
+                logger.debug(f"读取记忆进化游标失败: {e}")
+                return {'last_run_at': '1970-01-01 00:00:00', 'last_conversation_id': None}
+
+    def save_memory_evolution_cursor(self, last_run_at: str = None,
+                                     last_conversation_id: int = None) -> bool:
+        """保存记忆进化游标"""
+        with self.lock:
+            try:
+                cursor = self.conn.cursor()
+                cursor.execute('''
+                UPDATE memory_evolution_state
+                SET last_run_at = COALESCE(?, last_run_at),
+                    last_conversation_id = COALESCE(?, last_conversation_id),
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE id = 1
+                ''', (last_run_at, last_conversation_id))
+                if cursor.rowcount == 0:
+                    cursor.execute('''
+                    INSERT INTO memory_evolution_state (id, last_run_at, last_conversation_id)
+                    VALUES (1, ?, ?)
+                    ''', (last_run_at, last_conversation_id))
+                self.conn.commit()
+                return True
+            except Exception as e:
+                logger.debug(f"保存记忆进化游标失败: {e}")
+                return False
 
     # ==================== LLM 参数能力缓存 ====================
 
@@ -5842,7 +6698,11 @@ class DBManager:
                             item_info['item_detail_parsed'] = json.loads(item_info['item_detail'])
                         except:
                             item_info['item_detail_parsed'] = {}
-                    logger.info(f"item_info: {item_info}")
+                    # 日志脱敏：只输出标题和字段数量，避免完整商品详情/知识库刷屏与泄露
+                    logger.debug(
+                        f"读取商品信息: item_id={item_id} title={str(item_info.get('item_title') or '')[:30]} "
+                        f"字段数={len(item_info)}"
+                    )
                     return item_info
                 return None
 

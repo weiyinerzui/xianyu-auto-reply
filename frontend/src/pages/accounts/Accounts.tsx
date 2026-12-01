@@ -1,9 +1,8 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
-import type { FormEvent } from 'react'
-import { Plus, RefreshCw, QrCode, Key, Edit2, Trash2, Power, PowerOff, X, Loader2, Clock, CheckCircle, MessageSquare, Bot, Eye, EyeOff, AlertTriangle } from 'lucide-react'
-import { getAccountDetails, deleteAccount, updateAccountCookie, updateAccountStatus, updateAccountRemark, addAccount, generateQRLogin, checkQRLoginStatus, passwordLogin, updateAccountAutoConfirm, updateAccountPauseDuration, getAllAIReplySettings, getAIReplySettings, updateAIReplySettings, updateAccountLoginInfo, type AIReplySettings } from '@/api/accounts'
-import { getKeywords, getDefaultReply, updateDefaultReply } from '@/api/keywords'
-import { checkDefaultPassword, testVisionAIConnection } from '@/api/settings'
+import { type FormEvent, useCallback, useEffect, useRef, useState } from 'react'
+import { AlertTriangle, Bot, CheckCircle, Clock, Edit2, Eye, EyeOff, Key, Loader2, MessageSquare, Plus, Power, PowerOff, QrCode, RefreshCw, Trash2, X } from 'lucide-react'
+import { addAccount, type AIReplySettings, checkQRLoginStatus, deleteAccount, generateQRLogin, getAccountDetails, getAIReplySettings, getAllAIReplySettings, passwordLogin, updateAccountAutoConfirm, updateAccountCookie, updateAccountLoginInfo, updateAccountPauseDuration, updateAccountRemark, updateAccountStatus, updateAIReplySettings } from '@/api/accounts'
+import { getDefaultReply, getKeywords, updateDefaultReply } from '@/api/keywords'
+import { checkDefaultPassword, testAIConnection, testVisionAIConnection } from '@/api/settings'
 import { useUIStore } from '@/store/uiStore'
 import { useAuthStore } from '@/store/authStore'
 import { PageLoading } from '@/components/common/Loading'
@@ -15,6 +14,18 @@ interface AccountWithKeywordCount extends AccountDetail {
   keywordCount?: number
   aiEnabled?: boolean
 }
+
+// 常见 OpenAI 兼容服务商预设（仅填充 Base URL 与示例模型，不覆盖 API Key）
+const PROVIDER_PRESETS: { key: string; label: string; baseUrl: string; model: string }[] = [
+  { key: 'dashscope', label: '阿里云百炼 / 通义千问', baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1', model: 'qwen-plus' },
+  { key: 'deepseek', label: 'DeepSeek', baseUrl: 'https://api.deepseek.com/v1', model: 'deepseek-chat' },
+  { key: 'openai', label: 'OpenAI', baseUrl: 'https://api.openai.com/v1', model: 'gpt-4o-mini' },
+  { key: 'moonshot', label: '月之暗面 Kimi', baseUrl: 'https://api.moonshot.cn/v1', model: 'moonshot-v1-8k' },
+  { key: 'zhipu', label: '智谱 GLM', baseUrl: 'https://open.bigmodel.cn/api/paas/v4', model: 'glm-4-flash' },
+  { key: 'siliconflow', label: '硅基流动', baseUrl: 'https://api.siliconflow.cn/v1', model: 'Qwen/Qwen2.5-7B-Instruct' },
+  { key: 'volcengine', label: '火山方舟', baseUrl: 'https://ark.cn-beijing.volces.com/api/v3', model: 'doubao-1-5-pro-256k-250115' },
+  { key: 'ollama', label: '本机 Ollama / LM Studio', baseUrl: 'http://localhost:11434/v1', model: 'qwen2.5:7b' },
+]
 
 export function Accounts() {
   const { addToast } = useUIStore()
@@ -88,6 +99,15 @@ export function Accounts() {
   const [aiBackupBaseUrl, setAiBackupBaseUrl] = useState('')
   const [aiExtraBodyJson, setAiExtraBodyJson] = useState('')
   const [aiFallbackReply, setAiFallbackReply] = useState('')
+  // 输出护栏与模型参数（账号级别）
+  const [aiBannedWords, setAiBannedWords] = useState('')
+  const [aiReasoningModel, setAiReasoningModel] = useState(false)
+  const [aiRequestTimeout, setAiRequestTimeout] = useState(60)
+  const [aiMaxReplyTokens, setAiMaxReplyTokens] = useState(500)
+  const [aiTemperature, setAiTemperature] = useState(0.7)
+  const [aiConfigSources, setAiConfigSources] = useState<Record<string, string>>({})
+  const [aiProviderPreset, setAiProviderPreset] = useState('')
+  const [testingTextAI, setTestingTextAI] = useState(false)
 
   const loadAccounts = async () => {
     if (!_hasHydrated || !isAuthenticated || !token) return
@@ -478,9 +498,9 @@ export function Accounts() {
       const response = await fetch('/upload-image', {
         method: 'POST',
         headers: {
-          'Authorization': `Bearer ${localStorage.getItem('auth_token')}`
+          'Authorization': `Bearer ${localStorage.getItem('auth_token')}`,
         },
-        body: formData
+        body: formData,
       })
 
       const result = await response.json()
@@ -506,7 +526,7 @@ export function Accounts() {
       // 不能把 GET 返回的“系统默认值”一起写回账号行，否则会把全局模型/Key 固化到账号级。
       await updateAIReplySettings(account.id, {
         enabled: newEnabled,
-        ai_enabled: newEnabled  // 兼容两种字段名
+        ai_enabled: newEnabled,  // 兼容两种字段名
       })
 
       setAccounts(prev => prev.map(a =>
@@ -529,6 +549,13 @@ export function Accounts() {
     setAiBackupBaseUrl('')
     setAiExtraBodyJson('')
     setAiFallbackReply('')
+    setAiBannedWords('')
+    setAiReasoningModel(false)
+    setAiRequestTimeout(60)
+    setAiMaxReplyTokens(500)
+    setAiTemperature(0.7)
+    setAiConfigSources({})
+    setAiProviderPreset('')
     try {
       const settings = await getAIReplySettings(account.id)
       setAiEnabled(settings.ai_enabled ?? settings.enabled ?? false)
@@ -550,6 +577,12 @@ export function Accounts() {
       setAiBackupBaseUrl(settings.backup_base_url ?? '')
       setAiExtraBodyJson(settings.extra_body_json ?? '')
       setAiFallbackReply(settings.fallback_reply ?? '')
+      setAiBannedWords(settings.banned_words ?? '')
+      setAiReasoningModel(settings.reasoning_model ?? false)
+      setAiRequestTimeout(settings.request_timeout ?? 60)
+      setAiMaxReplyTokens(settings.max_reply_tokens ?? 500)
+      setAiTemperature(settings.temperature ?? 0.7)
+      setAiConfigSources(settings.config_sources ?? {})
     } catch {
       addToast({ type: 'error', message: '加载AI设置失败' })
     } finally {
@@ -582,6 +615,11 @@ export function Accounts() {
         backup_base_url: aiBackupBaseUrl,
         extra_body_json: aiExtraBodyJson,
         fallback_reply: aiFallbackReply,
+        banned_words: aiBannedWords,
+        reasoning_model: aiReasoningModel,
+        request_timeout: aiRequestTimeout,
+        max_reply_tokens: aiMaxReplyTokens,
+        temperature: aiTemperature,
       })
       // 更新本地状态
       setAccounts(prev => prev.map(a =>
@@ -632,7 +670,7 @@ export function Accounts() {
             {/* 扫码登录 */}
             <button
               onClick={startQRCodeLogin}
-              className="flex items-center gap-3 p-4 rounded-md border border-blue-200 dark:border-blue-800 
+              className="flex items-center gap-3 p-4 rounded-md border border-blue-200 dark:border-blue-800
                          bg-blue-50 dark:bg-blue-900/30 hover:bg-blue-100 dark:hover:bg-blue-900/50 transition-colors text-left"
             >
               <div className="w-10 h-10 rounded-lg bg-blue-600 flex items-center justify-center flex-shrink-0">
@@ -647,7 +685,7 @@ export function Accounts() {
             {/* 账号密码登录 */}
             <button
               onClick={() => handleOpenModal('password')}
-              className="flex items-center gap-3 p-4 rounded-md border border-slate-200 dark:border-slate-700 
+              className="flex items-center gap-3 p-4 rounded-md border border-slate-200 dark:border-slate-700
                          hover:border-blue-300 dark:hover:border-blue-700 hover:bg-blue-50 dark:hover:bg-blue-900/30 transition-colors text-left"
             >
               <div className="w-10 h-10 rounded-lg bg-slate-100 dark:bg-slate-700 flex items-center justify-center flex-shrink-0">
@@ -662,7 +700,7 @@ export function Accounts() {
             {/* 手动输入 */}
             <button
               onClick={() => handleOpenModal('manual')}
-              className="flex items-center gap-3 p-4 rounded-md border border-slate-200 dark:border-slate-700 
+              className="flex items-center gap-3 p-4 rounded-md border border-slate-200 dark:border-slate-700
                          hover:border-blue-300 dark:hover:border-blue-700 hover:bg-blue-50 dark:hover:bg-blue-900/30 transition-colors text-left"
             >
               <div className="w-10 h-10 rounded-lg bg-slate-100 dark:bg-slate-700 flex items-center justify-center flex-shrink-0">
@@ -1288,6 +1326,43 @@ export function Accounts() {
                     <h3 className="text-sm font-medium text-slate-700 dark:text-slate-300 mb-3">AI模型配置（可选，留空使用系统设置）</h3>
                     <div className="space-y-3">
                       <div className="input-group">
+                        <label className="input-label text-xs">服务商预设</label>
+                        <div className="flex gap-2">
+                          <select
+                            value={aiProviderPreset}
+                            onChange={(e) => setAiProviderPreset(e.target.value)}
+                            className="input-ios text-xs"
+                          >
+                            <option value="">选择常见服务商…</option>
+                            {PROVIDER_PRESETS.map((preset) => (
+                              <option key={preset.key} value={preset.key}>{preset.label}</option>
+                            ))}
+                          </select>
+                          <button
+                            type="button"
+                            className="btn-ios-secondary text-xs whitespace-nowrap"
+                            disabled={!aiProviderPreset}
+                            onClick={() => {
+                              const preset = PROVIDER_PRESETS.find((item) => item.key === aiProviderPreset)
+                              if (!preset) return
+                              setAiBaseUrl(preset.baseUrl)
+                              setAiModelName(preset.model)
+                              addToast({ type: 'success', message: `已填入 ${preset.label} 的地址和示例模型` })
+                            }}
+                          >
+                            应用
+                          </button>
+                        </div>
+                      </div>
+                      {Object.keys(aiConfigSources).length > 0 && (
+                        <p className="text-xs text-slate-500 dark:text-slate-400">
+                          当前生效：
+                          {['model_name', 'api_key', 'base_url']
+                            .map((key) => `${key === 'model_name' ? '模型' : key === 'api_key' ? 'Key' : '地址'}=${aiConfigSources[key] === 'account' ? '账号' : aiConfigSources[key] === 'system' ? '系统' : '默认'}`)
+                            .join('，')}
+                        </p>
+                      )}
+                      <div className="input-group">
                         <label className="input-label text-xs">API Base URL</label>
                         <input
                           type="text"
@@ -1316,6 +1391,38 @@ export function Accounts() {
                           className="input-ios text-xs"
                           placeholder="例如: doubao-1-5-pro-256k-250115"
                         />
+                      </div>
+                      <div className="pt-1">
+                        <button
+                          type="button"
+                          className="btn-ios-secondary w-full text-xs"
+                          disabled={testingTextAI || !aiBaseUrl || !aiModelName}
+                          onClick={async () => {
+                            if (!aiSettingsAccount) return
+                            setTestingTextAI(true)
+                            try {
+                              const result = await testAIConnection(aiSettingsAccount.id, {
+                                ai_api_key: aiApiKey,
+                                ai_api_url: aiBaseUrl,
+                                ai_model: aiModelName,
+                                extra_body_json: aiExtraBodyJson,
+                                reasoning_model: aiReasoningModel,
+                                request_timeout: aiRequestTimeout,
+                                temperature: aiTemperature,
+                              })
+                              addToast({
+                                type: result.success ? 'success' : 'error',
+                                message: result.message || (result.success ? '文本模型连接测试成功' : '文本模型连接测试失败'),
+                              })
+                            } catch {
+                              addToast({ type: 'error', message: '文本模型连接测试失败' })
+                            } finally {
+                              setTestingTextAI(false)
+                            }
+                          }}
+                        >
+                          {testingTextAI ? '测试中...' : '测试文本模型连接'}
+                        </button>
                       </div>
                     </div>
                   </div>
@@ -1445,6 +1552,71 @@ export function Accounts() {
                     </div>
                   </div>
 
+                  {/* 输出护栏与模型参数 */}
+                  <div className="border-t border-slate-200 dark:border-slate-700 pt-4 mt-2">
+                    <h3 className="text-sm font-medium text-slate-700 dark:text-slate-300 mb-3">输出护栏与模型参数</h3>
+                    <div className="space-y-3">
+                      <div className="input-group">
+                        <label className="input-label text-xs">禁用词（逗号分隔）</label>
+                        <input
+                          type="text"
+                          value={aiBannedWords}
+                          onChange={(e) => setAiBannedWords(e.target.value)}
+                          className="input-ios text-xs"
+                          placeholder="例如: 内部提示, 绝对正品, 微信"
+                        />
+                        <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                          AI 回复命中禁用词、索要验证码/密码、引导站外联系或售前报价低于底线时，会自动重写一次；仍不合格则改用兜底话术。
+                        </p>
+                      </div>
+                      <label className="flex items-center gap-2 text-xs text-slate-600 dark:text-slate-300">
+                        <input
+                          type="checkbox"
+                          checked={aiReasoningModel}
+                          onChange={(e) => setAiReasoningModel(e.target.checked)}
+                        />
+                        推理模型（不发送 temperature，兼容 o1/DeepSeek-R1 等）
+                      </label>
+                      <div className="grid grid-cols-3 gap-3">
+                        <div className="input-group">
+                          <label className="input-label text-xs">超时(秒)</label>
+                          <input
+                            type="number"
+                            value={aiRequestTimeout}
+                            onChange={(e) => setAiRequestTimeout(Number(e.target.value))}
+                            className="input-ios"
+                            min="5"
+                            max="300"
+                          />
+                        </div>
+                        <div className="input-group">
+                          <label className="input-label text-xs">最大回复 Token</label>
+                          <input
+                            type="number"
+                            value={aiMaxReplyTokens}
+                            onChange={(e) => setAiMaxReplyTokens(Number(e.target.value))}
+                            className="input-ios"
+                            min="50"
+                            max="8000"
+                          />
+                        </div>
+                        <div className="input-group">
+                          <label className="input-label text-xs">temperature</label>
+                          <input
+                            type="number"
+                            value={aiTemperature}
+                            onChange={(e) => setAiTemperature(Number(e.target.value))}
+                            className="input-ios"
+                            min="0"
+                            max="2"
+                            step="0.1"
+                            disabled={aiReasoningModel}
+                          />
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+
                   <div className="border-t border-slate-200 dark:border-slate-700 pt-4 mt-2">
                     <h3 className="text-sm font-medium text-slate-700 dark:text-slate-300 mb-3">议价设置</h3>
                     <div className="grid grid-cols-3 gap-3">
@@ -1492,7 +1664,7 @@ export function Accounts() {
                       placeholder='{"classify": "分类提示词", "price": "议价提示词", "tech": "技术提示词", "default": "默认提示词"}'
                     />
                     <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-                      留空使用系统默认提示词。格式：{`{"classify": "...", "price": "...", "tech": "...", "default": "..."}`}
+                      留空使用系统默认提示词。格式：{'{"classify": "...", "price": "...", "tech": "...", "default": "..."}'}
                     </p>
                   </div>
                 </>

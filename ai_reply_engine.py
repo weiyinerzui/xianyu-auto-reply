@@ -14,11 +14,13 @@ import time
 import asyncio
 import sqlite3
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from typing import List, Dict, Optional
 from loguru import logger
 from db_manager import db_manager
 from utils import llm_compat
 from utils import sales_stage as sales_stage_utils
+from utils import reply_guardrails
 
 
 class AIReplyEngine:
@@ -35,6 +37,8 @@ class AIReplyEngine:
         self._chat_locks_lock = threading.Lock()
         self._chat_lock_times = {}  # 新增: 记录每个锁的最后使用时间
         self._max_chat_locks = 500  # 新增: 最大锁数量
+        # 专用线程池：避免默认 executor 被 10 秒防抖等待占满，影响其他异步任务
+        self._executor = ThreadPoolExecutor(max_workers=8, thread_name_prefix='ai-reply')
     
     def _init_default_prompts(self):
         """初始化默认提示词"""
@@ -466,6 +470,15 @@ class AIReplyEngine:
                 ]
 
                 effective_max_tokens = 1500 if image_urls else 500
+                try:
+                    effective_max_tokens = max(1500, int(settings.get('max_reply_tokens') or 500)) \
+                        if image_urls else int(settings.get('max_reply_tokens') or 500)
+                except (TypeError, ValueError):
+                    effective_max_tokens = 1500 if image_urls else 500
+                try:
+                    reply_temperature = float(settings.get('temperature', 0.7))
+                except (TypeError, ValueError):
+                    reply_temperature = 0.7
                 reply = ''
                 try:
                     llm_result = self._call_llm(
@@ -478,7 +491,7 @@ class AIReplyEngine:
                         image_urls=image_urls,
                         purpose='vision_reply' if image_urls else 'reply',
                         max_tokens=effective_max_tokens,
-                        temperature=0.7,
+                        temperature=reply_temperature,
                     )
                     reply = (llm_result.text or '').strip()
                     logger.info(
@@ -508,6 +521,24 @@ class AIReplyEngine:
                         logger.error(f"AI回复为空且未配置兜底话术，本次不回复 (账号: {cookie_id})")
                         return None
 
+                # 11.5 输出护栏：违禁词/敏感信息/站外联系/售价底线/阶段错位
+                guarded_reply = self._apply_reply_guardrails(
+                    reply,
+                    settings=settings,
+                    stage=stage_result.stage,
+                    item_info=item_info,
+                    messages=messages,
+                    cookie_id=cookie_id,
+                    chat_id=chat_id,
+                    item_id=item_id,
+                    max_tokens=effective_max_tokens,
+                    temperature=reply_temperature,
+                )
+                if guarded_reply is None:
+                    logger.error(f"AI回复未通过护栏且无安全兜底，本次不回复 (账号: {cookie_id})")
+                    return None
+                reply = guarded_reply
+
                 # 12. 保存AI回复到对话记录（带阶段）
                 self.save_conversation(
                     chat_id, cookie_id, user_id, item_id, "assistant", reply, intent,
@@ -516,7 +547,12 @@ class AIReplyEngine:
                     stage_reason=stage_result.reason,
                 )
 
-                logger.info(f"AI回复生成成功 (账号: {cookie_id}, 阶段: {stage_result.stage}): {reply}")
+                # 日志脱敏：INFO 只保留摘要，完整回复放 DEBUG
+                logger.info(
+                    f"AI回复生成成功 (账号: {cookie_id}, 阶段: {stage_result.stage}): "
+                    f"{reply[:50]}{'...' if len(reply) > 50 else ''}"
+                )
+                logger.debug(f"AI回复全文: {reply}")
                 return reply
 
         except Exception as e:
@@ -535,16 +571,87 @@ class AIReplyEngine:
                 return fallback_reply
             return None
 
+    def _apply_reply_guardrails(self, reply: str, *, settings: dict, stage: str,
+                                item_info: dict, messages: list, cookie_id: str,
+                                chat_id: str, item_id: str, max_tokens: int,
+                                temperature: float) -> Optional[str]:
+        """检查并必要时重写 AI 回复；返回 None 表示放弃发送。"""
+        price = (item_info or {}).get('price')
+        percent = settings.get('max_discount_percent', 10)
+        amount = settings.get('max_discount_amount', 100)
+        banned_words = settings.get('banned_words')
+
+        def _check(text: str):
+            return reply_guardrails.check_reply(
+                text,
+                stage=stage,
+                item_price=price,
+                max_discount_percent=percent,
+                max_discount_amount=amount,
+                banned_words=banned_words,
+            )
+
+        result = _check(reply)
+        if result.allowed:
+            return reply
+
+        codes = ','.join(issue.code for issue in result.issues)
+        logger.warning(f"AI回复触发护栏 [{codes}]，尝试重写一次 (账号: {cookie_id})")
+        floor = reply_guardrails.calculate_price_floor(
+            price,
+            max_discount_percent=percent,
+            max_discount_amount=amount,
+        )
+        try:
+            retry_messages = list(messages) + [
+                {"role": "assistant", "content": reply},
+                {"role": "user", "content": result.rewrite_instruction(price_floor=floor)},
+            ]
+            retry_result = self._call_llm(
+                settings,
+                retry_messages,
+                cookie_id=cookie_id,
+                chat_id=chat_id,
+                item_id=item_id,
+                sales_stage=stage,
+                purpose='guardrail_rewrite',
+                max_tokens=max_tokens,
+                temperature=min(max(temperature, 0.0), 0.3),
+            )
+            retry_reply = (retry_result.text or '').strip()
+            retry_check = _check(retry_reply)
+            if retry_reply and retry_check.allowed:
+                logger.info(f"AI回复护栏重写成功 (账号: {cookie_id})")
+                return retry_reply
+            logger.warning(
+                f"AI回复护栏重写未通过: "
+                f"{','.join(issue.code for issue in retry_check.issues) or 'empty'} (账号: {cookie_id})"
+            )
+        except Exception as e:
+            logger.warning(f"AI回复护栏重写失败（将使用兜底话术）: {e}")
+
+        fallback = reply_guardrails.safe_fallback(settings)
+        if fallback and _check(fallback).allowed:
+            logger.warning(f"AI回复未通过护栏，改用安全兜底话术 (账号: {cookie_id})")
+            return fallback
+        return None
+
     async def generate_reply_async(self, message: str, item_info: dict, chat_id: str,
                                    cookie_id: str, user_id: str, item_id: str,
                                    skip_wait: bool = False, image_urls: list = None) -> Optional[str]:
         """
-        异步包装器：在独立线程池中执行同步的 `generate_reply`，并返回结果。
-        这样可以在异步代码中直接 await，而不阻塞事件循环。
+        异步包装器：在专用线程池中执行同步的 `generate_reply`，并返回结果。
+        避免内部 10 秒防抖等待占满默认线程池、阻塞事件循环上的其他任务。
         """
         try:
-            import asyncio as _asyncio
-            return await _asyncio.to_thread(self.generate_reply, message, item_info, chat_id, cookie_id, user_id, item_id, skip_wait, image_urls)
+            loop = asyncio.get_running_loop()
+            return await loop.run_in_executor(
+                self._executor,
+                lambda: self.generate_reply(
+                    message, item_info, chat_id, cookie_id, user_id, item_id,
+                    skip_wait, image_urls,
+                ),
+            )
         except Exception as e:
             logger.error(f"异步生成回复失败: {e}")
             return None
@@ -691,6 +798,8 @@ class MemoryEvolutionService:
         self._task = None
         self._running = False
         self._last_run_timestamp = "1970-01-01 00:00:00"
+        self._last_run_id = 0
+        self._cursor_loaded = False
     
     async def start(self):
         """启动后台循环"""
@@ -726,11 +835,26 @@ class MemoryEvolutionService:
     async def _evolve_once(self):
         """执行一轮进化"""
         try:
-            conversations = db_manager.get_recent_conversations(self._last_run_timestamp, limit=100)
+            # 跨重启增量游标：进程重启后从上次处理位置继续，避免重复生成经验/建议
+            if not self._cursor_loaded:
+                cursor_state = db_manager.get_memory_evolution_cursor()
+                persisted = str(cursor_state.get('last_run_at') or '').strip()
+                try:
+                    persisted_id = int(cursor_state.get('last_conversation_id') or 0)
+                except (TypeError, ValueError):
+                    persisted_id = 0
+                if persisted and persisted >= self._last_run_timestamp:
+                    self._last_run_timestamp = persisted
+                    self._last_run_id = max(self._last_run_id, persisted_id)
+                self._cursor_loaded = True
+
+            conversations = db_manager.get_recent_conversations(
+                self._last_run_timestamp, limit=100, after_id=self._last_run_id
+            )
             if not conversations:
                 logger.debug("记忆进化：无新对话，跳过")
                 return
-            
+
             # 按 chat_id + cookie_id 分组
             groups = {}
             for conv in conversations:
@@ -764,10 +888,17 @@ class MemoryEvolutionService:
                 except Exception as e:
                     logger.error(f"分析对话失败 {key}: {e}")
             
-            # 更新最后运行时间
+            # 更新最后运行时间并持久化游标（重启后不重复分析同一批对话）
             if conversations:
                 self._last_run_timestamp = conversations[-1]['created_at']
-                logger.info(f"记忆进化完成，处理至 {self._last_run_timestamp}")
+                self._last_run_id = int(conversations[-1].get('id') or self._last_run_id)
+                db_manager.save_memory_evolution_cursor(
+                    self._last_run_timestamp, self._last_run_id
+                )
+                logger.info(
+                    f"记忆进化完成，处理至 {self._last_run_timestamp} "
+                    f"(conversation_id={self._last_run_id})"
+                )
         except Exception as e:
             logger.error(f"记忆进化执行失败: {e}")
     
@@ -861,7 +992,8 @@ class MemoryEvolutionService:
                     cookie_id, item_id,
                     suggestion.get('question', ''),
                     suggestion.get('answer', ''),
-                    conv_ids
+                    conv_ids,
+                    sales_stage=summary_stage,
                 )
                 suggestions_added += 1
             except Exception as e:

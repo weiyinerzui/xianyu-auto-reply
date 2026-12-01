@@ -57,7 +57,15 @@ export const updateAISettings = (data: Record<string, unknown>): Promise<ApiResp
 // 测试 AI 连接 - 需要指定 cookie_id
 export const testAIConnection = async (
   cookieId?: string,
-  settings?: { ai_api_key?: string; ai_api_url?: string; ai_model?: string }
+  settings?: {
+    ai_api_key?: string
+    ai_api_url?: string
+    ai_model?: string
+    extra_body_json?: string
+    reasoning_model?: boolean
+    request_timeout?: number
+    temperature?: number
+  },
 ): Promise<ApiResponse> => {
   if (!cookieId) {
     return { success: false, message: '请先选择一个账号进行测试' }
@@ -68,18 +76,22 @@ export const testAIConnection = async (
       message: '你好，这是一条测试消息',
     }
 
-    // 🔧 如果提供了 settings，添加到请求体中作为临时配置
-    if (settings && settings.ai_api_key && settings.ai_api_url && settings.ai_model) {
+    // 仅在表单提供了任一配置时使用临时配置；否则沿用数据库已保存配置
+    if (settings && (settings.ai_api_key || settings.ai_api_url || settings.ai_model)) {
       requestBody.test_settings = {
-        api_key: settings.ai_api_key,
-        base_url: settings.ai_api_url,
-        model_name: settings.ai_model,
+        api_key: settings.ai_api_key || '',
+        base_url: settings.ai_api_url || '',
+        model_name: settings.ai_model || '',
+        extra_body_json: settings.extra_body_json || '',
+        reasoning_model: settings.reasoning_model || false,
+        request_timeout: settings.request_timeout || 30,
+        temperature: settings.temperature ?? 0.7,
       }
     }
 
     const result = await post<{ success?: boolean; message?: string; reply?: string }>(
       `/ai-reply-test/${cookieId}`,
-      requestBody
+      requestBody,
     )
     if (result.reply) {
       return { success: true, message: `AI 回复: ${result.reply}` }
@@ -96,7 +108,7 @@ export const testAIConnection = async (
 // 测试视觉模型连接 - 需要指定 cookie_id
 export const testVisionAIConnection = async (
   cookieId?: string,
-  settings?: { vision_api_key?: string; vision_base_url?: string; vision_model_name?: string }
+  settings?: { vision_api_key?: string; vision_base_url?: string; vision_model_name?: string },
 ): Promise<ApiResponse> => {
   if (!cookieId) {
     return { success: false, message: '请先选择一个账号进行测试' }
@@ -116,7 +128,7 @@ export const testVisionAIConnection = async (
 
     const result = await post<{ success?: boolean; message?: string; reply?: string }>(
       `/ai-reply-test/${cookieId}`,
-      requestBody
+      requestBody,
     )
     if (result.reply) {
       return { success: true, message: `视觉模型回复: ${result.reply}` }

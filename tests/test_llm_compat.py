@@ -342,3 +342,25 @@ def test_fallback_is_tried_after_auth_failure():
     assert result.text == "备用模型回复"
     assert result.fallback_used is True
     assert result.model == "backup-model"
+
+
+def test_config_from_settings_honors_timeout_and_reasoning_model():
+    config = llm_compat.config_from_settings(
+        {
+            "model_name": "reasoner",
+            "api_key": "key",
+            "base_url": "https://example.com/v1",
+            "request_timeout": 15,
+            "reasoning_model": True,
+            "temperature": 0.7,
+        }
+    )
+    assert config.timeout == 15
+    assert config.temperature is None
+
+
+def test_config_from_settings_rejects_invalid_timeout():
+    config = llm_compat.config_from_settings(
+        {"model_name": "m", "api_key": "k", "base_url": "https://example.com/v1", "request_timeout": "abc"}
+    )
+    assert config.timeout == llm_compat.DEFAULT_TIMEOUT

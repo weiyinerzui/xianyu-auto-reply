@@ -339,6 +339,15 @@ def _normalize_usage(usage: Mapping[str, Any]) -> Dict[str, int]:
     }
 
 
+def _positive_float(value: Any, default: float) -> float:
+    """把配置值转成正数浮点；非法值回退默认值。"""
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return default
+    return parsed if parsed > 0 else default
+
+
 def config_from_settings(
     settings: Mapping[str, Any],
     *,
@@ -365,10 +374,15 @@ def config_from_settings(
         if not api_key:
             api_key = main_api_key
 
+    # 推理模型通常不接受 temperature，显式置空由兼容层省略该参数。
+    if settings.get("reasoning_model"):
+        temperature = None
+
     return LLMConfig(
         model=model,
         api_key=api_key,
         base_url=base_url,
+        timeout=_positive_float(settings.get("request_timeout"), DEFAULT_TIMEOUT),
         max_tokens=max_tokens,
         temperature=temperature,
         extra_body=parse_extra_body(settings.get("extra_body_json")),
@@ -396,10 +410,13 @@ def build_fallback_config(
     base_url = backup_base_url or str(settings.get("base_url") or "").strip()
     if not model:
         return None
+    if settings.get("reasoning_model"):
+        temperature = None
     return LLMConfig(
         model=model,
         api_key=api_key,
         base_url=base_url,
+        timeout=_positive_float(settings.get("request_timeout"), DEFAULT_TIMEOUT),
         max_tokens=max_tokens,
         temperature=temperature,
         extra_body=parse_extra_body(settings.get("extra_body_json")),

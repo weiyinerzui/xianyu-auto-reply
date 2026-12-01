@@ -1,4 +1,4 @@
-import { get, post, put, del } from '@/utils/request'
+import { del, get, post, put } from '@/utils/request'
 import type { Account, AccountDetail, ApiResponse } from '@/types'
 
 // 获取账号列表（返回账号ID数组）
@@ -11,7 +11,7 @@ export const getAccounts = async (): Promise<Account[]> => {
     enabled: true,
     use_ai_reply: false,
     use_default_reply: false,
-    auto_confirm: false
+    auto_confirm: false,
   }))
 }
 
@@ -165,6 +165,12 @@ export interface AIReplySettings {
   backup_base_url?: string
   extra_body_json?: string
   fallback_reply?: string
+  banned_words?: string
+  reasoning_model?: boolean
+  request_timeout?: number
+  max_reply_tokens?: number
+  temperature?: number
+  config_sources?: Record<string, string>
   // 兼容旧字段（前端内部使用）
   enabled?: boolean
 }
@@ -220,6 +226,22 @@ export const updateAIReplySettings = (cookieId: string, settings: Partial<AIRepl
   }
   if (settings.fallback_reply !== undefined) {
     payload.fallback_reply = settings.fallback_reply
+  }
+  // Phase 3/4：输出护栏与模型参数
+  if (settings.banned_words !== undefined) {
+    payload.banned_words = settings.banned_words
+  }
+  if (settings.reasoning_model !== undefined) {
+    payload.reasoning_model = settings.reasoning_model
+  }
+  if (settings.request_timeout !== undefined) {
+    payload.request_timeout = settings.request_timeout
+  }
+  if (settings.max_reply_tokens !== undefined) {
+    payload.max_reply_tokens = settings.max_reply_tokens
+  }
+  if (settings.temperature !== undefined) {
+    payload.temperature = settings.temperature
   }
 
   return put(`/ai-reply-settings/${cookieId}`, payload)

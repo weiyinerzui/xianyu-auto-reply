@@ -10,6 +10,7 @@ import hmac
 import secrets
 import time
 import json
+import hashlib
 import os
 import re
 import uvicorn
@@ -22,6 +23,7 @@ from db_manager import db_manager
 from file_log_collector import setup_file_logging, get_file_log_collector
 from ai_reply_engine import ai_reply_engine
 from utils import llm_compat
+from utils import knowledge_base_builder
 from utils.qr_login import qr_login_manager
 from utils.xianyu_utils import trans_cookies
 from utils.image_utils import image_manager
@@ -5112,10 +5114,25 @@ class AIReplySettings(BaseModel):
     backup_base_url: Optional[str] = None
     extra_body_json: Optional[str] = None
     fallback_reply: Optional[str] = None
+    banned_words: Optional[str] = None
+    reasoning_model: Optional[bool] = None
+    request_timeout: Optional[int] = None
+    max_reply_tokens: Optional[int] = None
+    temperature: Optional[float] = None
     max_discount_percent: Optional[int] = None
     max_discount_amount: Optional[int] = None
     max_bargain_rounds: Optional[int] = None
     custom_prompts: Optional[str] = None
+
+
+class SuggestionBatchRequest(BaseModel):
+    ids: List[int]
+    action: str = 'approve'  # approve | reject
+
+
+class KnowledgeBasePublishRequest(BaseModel):
+    include_pending: bool = False
+    text: Optional[str] = None
 
 
 # ==================== 知识库管理 ====================
@@ -5409,6 +5426,24 @@ def update_ai_reply_settings(cookie_id: str, settings: AIReplySettings, current_
                         raise ValueError('必须是 JSON 对象')
                 except (TypeError, ValueError) as extra_err:
                     raise HTTPException(status_code=400, detail=f'额外参数 JSON 格式错误: {extra_err}')
+        # 数值参数边界校验：避免前端误填导致请求必然失败
+        if settings_dict.get('request_timeout') is not None:
+            timeout_value = int(settings_dict['request_timeout'])
+            if not 5 <= timeout_value <= 300:
+                raise HTTPException(status_code=400, detail='请求超时必须在 5-300 秒之间')
+            settings_dict['request_timeout'] = timeout_value
+        if settings_dict.get('max_reply_tokens') is not None:
+            tokens_value = int(settings_dict['max_reply_tokens'])
+            if not 50 <= tokens_value <= 8000:
+                raise HTTPException(status_code=400, detail='最大回复 Token 必须在 50-8000 之间')
+            settings_dict['max_reply_tokens'] = tokens_value
+        if settings_dict.get('temperature') is not None:
+            temperature_value = float(settings_dict['temperature'])
+            if not 0 <= temperature_value <= 2:
+                raise HTTPException(status_code=400, detail='temperature 必须在 0-2 之间')
+            settings_dict['temperature'] = temperature_value
+        if settings_dict.get('banned_words') is not None:
+            settings_dict['banned_words'] = str(settings_dict['banned_words'])[:2000]
         logger.info(
             f"接收到AI回复设置更新请求 {cookie_id}: "
             f"fields={list(settings_dict.keys())}"
@@ -5611,13 +5646,24 @@ def test_ai_reply(cookie_id: str, test_data: dict, _: None = Depends(require_aut
 
             try:
                 test_message = test_data.get('message', '你好')
+                reasoning_model = bool(test_settings.get('reasoning_model'))
+                try:
+                    test_timeout = float(test_settings.get('request_timeout') or 30)
+                except (TypeError, ValueError):
+                    test_timeout = 30.0
+                try:
+                    test_temperature = None if reasoning_model else float(
+                        test_settings.get('temperature', 0.7)
+                    )
+                except (TypeError, ValueError):
+                    test_temperature = None if reasoning_model else 0.7
                 config = llm_compat.LLMConfig(
                     model=model_name,
                     api_key=api_key,
                     base_url=base_url,
                     max_tokens=64,
-                    temperature=0.7,
-                    timeout=30,
+                    temperature=test_temperature,
+                    timeout=max(5.0, min(test_timeout, 300.0)),
                     extra_body=llm_compat.parse_extra_body(extra_body_json),
                     purpose='test',
                 )
@@ -6965,60 +7011,110 @@ def delete_order(order_id: str, current_user: Dict[str, Any] = Depends(get_curre
 
 # ==================== 记忆进化系统：知识库建议审核 + 策略查看 ====================
 
+def _rebuild_item_knowledge_base(cookie_id: str, item_id: str, *,
+                                 include_pending: bool = False,
+                                 source: str = 'generated'):
+    """按当前 FAQ + 人工知识库重建并发布商品知识库。"""
+    item_info = db_manager.get_item_info(cookie_id, item_id)
+    if not item_info:
+        return None
+    faq_rows = db_manager.get_faq_stats(cookie_id, item_id=item_id, limit=500)
+    draft = knowledge_base_builder.build_item_kb(
+        item_info, faq_rows, include_pending=include_pending
+    )
+    db_manager.update_item_knowledge_base(
+        cookie_id, item_id, draft.text, draft.version, source
+    )
+    return draft
+
+
 @app.get('/api/memory/knowledge-suggestions/{cookie_id}')
-async def get_knowledge_suggestions_api(cookie_id: str, _: None = Depends(require_auth)):
-    """获取待审核的知识库建议列表"""
+async def get_knowledge_suggestions_api(cookie_id: str, status: str = 'pending',
+                                        item_id: str = None, sales_stage: str = None,
+                                        limit: int = 50, offset: int = 0,
+                                        _: None = Depends(require_auth)):
+    """获取知识库建议列表（默认待审核，可按商品/阶段/状态过滤）"""
     from db_manager import db_manager
     try:
-        suggestions = db_manager.get_pending_suggestions(cookie_id, limit=50)
+        suggestions = db_manager.get_knowledge_suggestions(
+            cookie_id, item_id=item_id, status=status or None,
+            sales_stage=sales_stage, limit=max(1, min(limit, 200)),
+            offset=max(0, offset),
+        )
         return {"success": True, "data": suggestions}
     except Exception as e:
         logger.error(f"获取知识库建议失败: {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
 
+@app.post('/api/memory/knowledge-suggestions/batch-review')
+async def batch_review_knowledge_suggestions(request: SuggestionBatchRequest,
+                                             _: None = Depends(require_auth)):
+    """批量审核建议；通过后自动重建受影响商品的知识库。"""
+    from db_manager import db_manager
+    action = str(request.action or '').lower()
+    if action not in ('approve', 'reject'):
+        raise HTTPException(status_code=400, detail="action 必须是 approve 或 reject")
+    if not request.ids:
+        raise HTTPException(status_code=400, detail="请选择要审核的建议")
+    try:
+        status = 'approved' if action == 'approve' else 'rejected'
+        affected = set()
+        approved_affected = set()
+        for suggestion_id in request.ids[:200]:
+            suggestion = db_manager.get_knowledge_suggestion(suggestion_id)
+            if suggestion and suggestion.get('item_id'):
+                key = (suggestion['cookie_id'], suggestion['item_id'])
+                affected.add(key)
+                if suggestion.get('status') == 'approved':
+                    approved_affected.add(key)
+        updated = db_manager.batch_update_suggestion_status(request.ids[:200], status)
+        rebuilt = []
+        # 通过需要重建；驳回已发布 FAQ 也需要重建，才能从知识库移除
+        rebuild_targets = affected if status == 'approved' else approved_affected
+        if rebuild_targets:
+            for cookie_id, item_id in rebuild_targets:
+                draft = _rebuild_item_knowledge_base(
+                    cookie_id, item_id, include_pending=False,
+                    source=f'suggestion_{status}',
+                )
+                if draft:
+                    rebuilt.append({'item_id': item_id, 'version': draft.version})
+        return {"success": True, "updated": updated, "rebuilt": rebuilt}
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"批量审核知识库建议失败: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
 @app.put('/api/memory/knowledge-suggestions/{suggestion_id}/approve')
 async def approve_knowledge_suggestion(suggestion_id: int, _: None = Depends(require_auth)):
-    """审核通过知识库建议，并将其写入商品知识库"""
+    """审核通过知识库建议，并重建商品知识库（去重、限长、带版本号）。"""
     from db_manager import db_manager
     try:
-        # 获取建议详情
-        with db_manager.lock:
-            cursor = db_manager.conn.cursor()
-            cursor.execute('''
-            SELECT cookie_id, item_id, question, suggested_answer
-            FROM knowledge_suggestions WHERE id = ? AND status = 'pending'
-            ''', (suggestion_id,))
-            row = cursor.fetchone()
-            if not row:
-                raise HTTPException(status_code=404, detail="建议不存在或已处理")
+        suggestion = db_manager.get_knowledge_suggestion(suggestion_id)
+        if not suggestion or suggestion.get('status') != 'pending':
+            raise HTTPException(status_code=404, detail="建议不存在或已处理")
 
-            cookie_id, item_id, question, answer = row
+        if not db_manager.update_suggestion_status(suggestion_id, 'approved'):
+            raise HTTPException(status_code=404, detail="建议不存在或已处理")
 
-            # 将建议写入商品知识库
-            if item_id:
-                cursor.execute('''
-                SELECT knowledge_base FROM item_info WHERE cookie_id = ? AND item_id = ?
-                ''', (cookie_id, item_id))
-                existing = cursor.fetchone()
-                if existing:
-                    kb = existing[0] or ""
-                    new_entry = f"\n【AI建议】\nQ: {question}\nA: {answer}"
-                    cursor.execute('''
-                    UPDATE item_info SET knowledge_base = ?, kb_updated_at = CURRENT_TIMESTAMP
-                    WHERE cookie_id = ? AND item_id = ?
-                    ''', (kb + new_entry, cookie_id, item_id))
-                else:
-                    new_entry = f"【AI建议】\nQ: {question}\nA: {answer}"
-                    cursor.execute('''
-                    INSERT INTO item_info (cookie_id, item_id, knowledge_base, kb_updated_at)
-                    VALUES (?, ?, ?, CURRENT_TIMESTAMP)
-                    ''', (cookie_id, item_id, new_entry))
-
-        # 更新建议状态
-        db_manager.update_suggestion_status(suggestion_id, 'approved')
-        logger.info(f"知识库建议 #{suggestion_id} 已审核通过并写入商品 {item_id} 知识库")
-        return {"success": True, "message": "建议已审核通过并写入知识库"}
+        draft = None
+        if suggestion.get('item_id'):
+            draft = _rebuild_item_knowledge_base(
+                suggestion['cookie_id'], suggestion['item_id'],
+                include_pending=False, source='suggestion_approved',
+            )
+        logger.info(
+            f"知识库建议 #{suggestion_id} 已审核通过"
+            + (f"并重建商品 {suggestion['item_id']} 知识库 (版本 {draft.version})" if draft else "")
+        )
+        return {
+            "success": True,
+            "message": "建议已审核通过并重建知识库",
+            "kb_version": draft.version if draft else None,
+        }
     except HTTPException:
         raise
     except Exception as e:
@@ -7031,14 +7127,167 @@ async def reject_knowledge_suggestion(suggestion_id: int, _: None = Depends(requ
     """拒绝知识库建议"""
     from db_manager import db_manager
     try:
+        suggestion = db_manager.get_knowledge_suggestion(suggestion_id)
         success = db_manager.update_suggestion_status(suggestion_id, 'rejected')
         if not success:
             raise HTTPException(status_code=404, detail="建议不存在或已处理")
+        # 已发布的 FAQ 被驳回后，及时从商品知识库移除
+        if suggestion and suggestion.get('status') == 'approved' and suggestion.get('item_id'):
+            _rebuild_item_knowledge_base(
+                suggestion['cookie_id'], suggestion['item_id'],
+                include_pending=False, source='suggestion_rejected',
+            )
         return {"success": True, "message": "建议已拒绝"}
     except HTTPException:
         raise
     except Exception as e:
         logger.error(f"拒绝知识库建议失败: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get('/api/memory/items/{cookie_id}')
+async def get_memory_items_api(cookie_id: str, _: None = Depends(require_auth)):
+    """商品记忆库：商品列表及建议/FAQ 概况"""
+    from db_manager import db_manager
+    try:
+        return {"success": True, "data": db_manager.get_memory_items(cookie_id)}
+    except Exception as e:
+        logger.error(f"获取商品记忆库列表失败: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get('/api/memory/faq/{cookie_id}')
+async def get_item_faq_api(cookie_id: str, item_id: str = None,
+                           sales_stage: str = None, status: str = None,
+                           limit: int = 100, offset: int = 0,
+                           _: None = Depends(require_auth)):
+    """商品 FAQ 聚合列表（按提问次数排序）"""
+    from db_manager import db_manager
+    try:
+        rows = db_manager.get_faq_stats(
+            cookie_id, item_id=item_id, sales_stage=sales_stage,
+            status=status, limit=max(1, min(limit, 500)), offset=max(0, offset),
+        )
+        return {"success": True, "data": rows}
+    except Exception as e:
+        logger.error(f"获取商品 FAQ 失败: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post('/api/memory/faq/rebuild/{cookie_id}')
+async def rebuild_faq_api(cookie_id: str, _: None = Depends(require_auth)):
+    """从历史建议重建 FAQ 统计（可重复执行）"""
+    from db_manager import db_manager
+    try:
+        result = db_manager.rebuild_faq_stats(cookie_id)
+        return {"success": True, **result}
+    except Exception as e:
+        logger.error(f"重建 FAQ 统计失败: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get('/api/memory/kb-preview/{cookie_id}/{item_id}')
+async def preview_item_kb_api(cookie_id: str, item_id: str,
+                              include_pending: bool = False,
+                              _: None = Depends(require_auth)):
+    """预览商品知识库（不写入数据库）"""
+    from db_manager import db_manager
+    try:
+        item_info = db_manager.get_item_info(cookie_id, item_id)
+        if not item_info:
+            raise HTTPException(status_code=404, detail="商品不存在")
+        faq_rows = db_manager.get_faq_stats(cookie_id, item_id=item_id, limit=500)
+        draft = knowledge_base_builder.build_item_kb(
+            item_info, faq_rows, include_pending=include_pending
+        )
+        return {
+            "success": True,
+            "item_id": item_id,
+            "item_title": item_info.get('item_title') or '',
+            **draft.as_dict(),
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"预览商品知识库失败: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post('/api/memory/kb-publish/{cookie_id}/{item_id}')
+async def publish_item_kb_api(cookie_id: str, item_id: str,
+                              request: KnowledgeBasePublishRequest = None,
+                              _: None = Depends(require_auth)):
+    """发布商品知识库（可提交人工编辑后的文本）"""
+    from db_manager import db_manager
+    payload = request or KnowledgeBasePublishRequest()
+    try:
+        if not db_manager.get_item_info(cookie_id, item_id):
+            raise HTTPException(status_code=404, detail="商品不存在")
+        text = str(payload.text or '').strip()[:20000]
+        if text:
+            version = hashlib.sha256(text.encode('utf-8')).hexdigest()[:12]
+            success = db_manager.update_item_knowledge_base(
+                cookie_id, item_id, text, version, 'manual'
+            )
+            if not success:
+                raise HTTPException(status_code=404, detail="商品不存在")
+            return {"success": True, "version": version, "char_count": len(text)}
+        draft = _rebuild_item_knowledge_base(
+            cookie_id, item_id,
+            include_pending=bool(payload.include_pending),
+            source='published',
+        )
+        if not draft:
+            raise HTTPException(status_code=404, detail="商品不存在")
+        return {"success": True, **draft.as_dict()}
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"发布商品知识库失败: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get('/api/memory/health/{cookie_id}')
+async def get_memory_health_api(cookie_id: str, days: int = 30,
+                                _: None = Depends(require_auth)):
+    """记忆库健康度：待审核积压、FAQ 覆盖、转化与退款。"""
+    from db_manager import db_manager
+    try:
+        window = max(1, min(days, 90))
+        return {
+            "success": True,
+            "health": db_manager.get_memory_health(cookie_id, days=window),
+            "funnel": db_manager.get_conversation_funnel(cookie_id, days=window),
+            "ai": db_manager.get_ai_call_stats(cookie_id=cookie_id, days=window),
+        }
+    except Exception as e:
+        logger.error(f"获取记忆库健康度失败: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get('/api/memory/funnel/{cookie_id}')
+async def get_memory_funnel_api(cookie_id: str, days: int = 30,
+                                _: None = Depends(require_auth)):
+    """会话漏斗：咨询 → 成交 → 退款"""
+    from db_manager import db_manager
+    try:
+        return {
+            "success": True,
+            "data": db_manager.get_conversation_funnel(cookie_id, days=max(1, min(days, 90))),
+        }
+    except Exception as e:
+        logger.error(f"获取会话漏斗失败: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get('/api/memory/strategy-leaderboard/{cookie_id}')
+async def get_strategy_leaderboard_api(cookie_id: str, _: None = Depends(require_auth)):
+    """策略效果排行（按有效分/成交次数）"""
+    from db_manager import db_manager
+    try:
+        return {"success": True, "data": db_manager.get_strategy_leaderboard(cookie_id)}
+    except Exception as e:
+        logger.error(f"获取策略排行失败: {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
 

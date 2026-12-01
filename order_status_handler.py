@@ -341,6 +341,23 @@ class OrderStatusHandler:
             if not buyer_id:
                 return
 
+            # 结果归因：无论是否识别出客户类型，成交/退款都计入漏斗
+            try:
+                raw_amount = str(order.get('amount') or '').replace('¥', '').replace('￥', '').replace(',', '').strip()
+                amount = float(raw_amount) if raw_amount else 0.0
+            except (TypeError, ValueError):
+                amount = 0.0
+            db_manager.record_conversation_outcome(
+                cookie_id=cookie_id,
+                chat_id='',
+                user_id=buyer_id,
+                item_id=item_id,
+                order_id=order_id,
+                order_status=new_status,
+                outcome='converted' if new_status in SUCCESS_STATUSES else 'refund',
+                amount=amount,
+            )
+
             # 反查客户类型
             customer_type = db_manager.get_customer_type_for_order(cookie_id, buyer_id, item_id)
             if not customer_type:
