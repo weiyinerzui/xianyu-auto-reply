@@ -3188,10 +3188,147 @@ async def trigger_scheduled_task(task_code: str, _: None = Depends(require_auth)
     """手动触发定时任务"""
     try:
         from utils.scheduler.global_runner import global_task_runner
-        if task_code in ('db_backup', 'delivery_timeout'):
+        if task_code in ('db_backup', 'delivery_timeout', 'listing_monitor'):
             result = await global_task_runner.trigger_task(task_code)
             return {'success': True, 'message': result}
         return {'success': False, 'message': f'任务 {task_code} 为实例级任务，无法手动触发'}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+# ------------------------- 商品监控接口 -------------------------
+
+class ListingMonitorTaskIn(BaseModel):
+    cookie_id: str
+    keyword: str
+    monitor_type: str = "new"
+    price_min: Optional[float] = None
+    price_max: Optional[float] = None
+    sort_str: str = ""
+    enabled: bool = True
+
+
+class ListingMonitorTaskUpdate(BaseModel):
+    keyword: Optional[str] = None
+    monitor_type: Optional[str] = None
+    price_min: Optional[float] = None
+    price_max: Optional[float] = None
+    sort_str: Optional[str] = None
+    enabled: Optional[bool] = None
+
+
+def _validate_listing_monitor_payload(monitor_type: Optional[str], price_min: Optional[float],
+                                      price_max: Optional[float], sort_str: Optional[str]) -> None:
+    """校验监控任务的枚举值与价格区间，非法时拖 400"""
+    from utils.listing_monitor import SORT_PRESETS, VALID_MONITOR_TYPES
+    if monitor_type is not None and monitor_type not in VALID_MONITOR_TYPES:
+        raise HTTPException(status_code=400, detail=f"监控类型仅支持 {'/'.join(VALID_MONITOR_TYPES)}")
+    if price_min is not None and price_min < 0:
+        raise HTTPException(status_code=400, detail='最低价格不能为负数')
+    if price_max is not None and price_max < 0:
+        raise HTTPException(status_code=400, detail='最高价格不能为负数')
+    if price_min is not None and price_max is not None and price_min > price_max:
+        raise HTTPException(status_code=400, detail='价格区间无效：最低价不能高于最高价')
+    if sort_str is not None and sort_str not in SORT_PRESETS:
+        raise HTTPException(status_code=400, detail=f"排序方式仅支持 {'/'.join(SORT_PRESETS)}")
+
+
+def _get_user_cookie_ids(current_user: Dict[str, Any]) -> Dict[str, str]:
+    """获取当前用户名下的 Cookie（id -> value），用于归属校验"""
+    from db_manager import db_manager
+    return db_manager.get_all_cookies(current_user['user_id'])
+
+
+@app.get('/listing-monitor/tasks')
+def get_listing_monitor_tasks(current_user: Dict[str, Any] = Depends(get_current_user)):
+    """获取当前用户所有账号的商品监控任务"""
+    from utils.listing_monitor import get_tasks_by_cookies
+    try:
+        user_cookies = _get_user_cookie_ids(current_user)
+        return {'tasks': get_tasks_by_cookies(list(user_cookies.keys()))}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post('/listing-monitor/tasks')
+def create_listing_monitor_task(task_data: ListingMonitorTaskIn,
+                                current_user: Dict[str, Any] = Depends(get_current_user)):
+    """创建商品监控任务"""
+    from utils.listing_monitor import create_task
+    try:
+        user_cookies = _get_user_cookie_ids(current_user)
+        if task_data.cookie_id not in user_cookies:
+            raise HTTPException(status_code=403, detail='无权限操作该 Cookie')
+        if not task_data.keyword.strip():
+            raise HTTPException(status_code=400, detail='关键词不能为空')
+        _validate_listing_monitor_payload(task_data.monitor_type, task_data.price_min,
+                                          task_data.price_max, task_data.sort_str)
+        task_id = create_task(task_data.cookie_id, task_data.keyword.strip(), task_data.monitor_type,
+                              task_data.price_min, task_data.price_max, task_data.sort_str,
+                              task_data.enabled)
+        if task_id is None:
+            raise HTTPException(status_code=400, detail='创建失败')
+        return {'msg': 'listing monitor task created', 'id': task_id}
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.put('/listing-monitor/tasks/{task_id}')
+def update_listing_monitor_task(task_id: int, data: ListingMonitorTaskUpdate,
+                                current_user: Dict[str, Any] = Depends(get_current_user)):
+    """更新商品监控任务（含启停）；未提供的字段沿用原值，价格区间可显式传 null 清空"""
+    from utils.listing_monitor import update_task
+    try:
+        task = _get_owned_listing_monitor_task(task_id, current_user)
+        if data.keyword is not None:
+            final_keyword = data.keyword.strip()
+            if not final_keyword:
+                raise HTTPException(status_code=400, detail='关键词不能为空')
+        else:
+            final_keyword = task['keyword']
+        monitor_type = data.monitor_type if data.monitor_type is not None else task['monitor_type']
+        price_min = data.price_min if data.price_min is not None else task['price_min']
+        price_max = data.price_max if data.price_max is not None else task['price_max']
+        sort_str = data.sort_str if data.sort_str is not None else task['sort_str']
+        enabled = data.enabled if data.enabled is not None else task['enabled']
+        _validate_listing_monitor_payload(monitor_type, price_min, price_max, sort_str)
+        success = update_task(task_id, keyword=final_keyword, monitor_type=monitor_type,
+                              price_min=price_min, price_max=price_max,
+                              sort_str=sort_str, enabled=enabled)
+        if not success:
+            raise HTTPException(status_code=404, detail='监控任务不存在')
+        return {'msg': 'listing monitor task updated'}
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+def _get_owned_listing_monitor_task(task_id: int, current_user: Dict[str, Any]) -> Dict[str, Any]:
+    """读取监控任务并校验其账号属于当前用户，不存在或越权时拖 404/403"""
+    from utils.listing_monitor import get_task
+    task = get_task(task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail='监控任务不存在')
+    user_cookies = _get_user_cookie_ids(current_user)
+    if task['cookie_id'] not in user_cookies:
+        raise HTTPException(status_code=403, detail='无权限操作该监控任务')
+    return task
+
+
+@app.delete('/listing-monitor/tasks/{task_id}')
+def delete_listing_monitor_task(task_id: int, current_user: Dict[str, Any] = Depends(get_current_user)):
+    """删除商品监控任务（连带价格快照）"""
+    from utils.listing_monitor import delete_task
+    try:
+        _get_owned_listing_monitor_task(task_id, current_user)
+        if not delete_task(task_id):
+            raise HTTPException(status_code=404, detail='监控任务不存在')
+        return {'msg': 'listing monitor task deleted'}
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 

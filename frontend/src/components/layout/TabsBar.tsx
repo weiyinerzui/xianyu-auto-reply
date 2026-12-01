@@ -35,6 +35,7 @@ const routeTitles: Record<string, string> = {
   '/notification-channels': '通知渠道',
   '/message-notifications': '消息通知',
   '/item-search': '商品搜索',
+  '/listing-monitor': '商品监控',
   '/settings': '系统设置',
   '/admin/users': '用户管理',
   '/admin/logs': '系统日志',
