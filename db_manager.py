@@ -178,6 +178,9 @@ from PIL import Image, ImageDraw, ImageFont
 from typing import List, Tuple, Dict, Optional, Any
 from loguru import logger
 
+# SQLite 连接加固（WAL + busy_timeout）；说明见 utils/sqlite_tuning.py
+from utils.sqlite_tuning import configure as _configure_sqlite
+
 # 允许的表名白名单（SQL注入防护）
 ALLOWED_TABLES = frozenset([
     'cookies', 'keywords', 'cards', 'delivery_rules',
@@ -263,6 +266,9 @@ class DBManager:
         """初始化数据库表结构"""
         try:
             self.conn = sqlite3.connect(self.db_path, check_same_thread=False)
+            # WAL + busy_timeout：本连接同时被 asyncio 任务与 uvicorn 线程使用，
+            # 未加固时并发读写会直接抛 "database is locked"（见 utils/sqlite_tuning.py）。
+            _configure_sqlite(self.conn, "db_manager:init")
             cursor = self.conn.cursor()
             
             # 创建用户表
@@ -358,6 +364,8 @@ class DBManager:
                 max_discount_amount INTEGER DEFAULT 100,
                 max_bargain_rounds INTEGER DEFAULT 3,
                 custom_prompts TEXT,
+                manual_reply_ai_pause_enabled INTEGER DEFAULT 0,
+                manual_reply_ai_pause_minutes INTEGER DEFAULT 10,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 FOREIGN KEY (cookie_id) REFERENCES cookies(id) ON DELETE CASCADE
@@ -378,6 +386,24 @@ class DBManager:
                 logger.info("ai_reply_settings 视觉模型字段迁移完成")
             except Exception as migration_e:
                 logger.warning(f"ai_reply_settings 视觉模型字段迁移失败（可能已存在）: {migration_e}")
+
+            # 迁移：人工回复后「只暂停 AI」的开关与时长（默认关闭、10 分钟）
+            try:
+                cursor.execute("PRAGMA table_info(ai_reply_settings)")
+                existing_columns = {row[1] for row in cursor.fetchall()}
+                if 'manual_reply_ai_pause_enabled' not in existing_columns:
+                    cursor.execute(
+                        "ALTER TABLE ai_reply_settings "
+                        "ADD COLUMN manual_reply_ai_pause_enabled INTEGER DEFAULT 0"
+                    )
+                if 'manual_reply_ai_pause_minutes' not in existing_columns:
+                    cursor.execute(
+                        "ALTER TABLE ai_reply_settings "
+                        "ADD COLUMN manual_reply_ai_pause_minutes INTEGER DEFAULT 10"
+                    )
+                self.conn.commit()
+            except Exception as migration_e:
+                logger.warning(f"ai_reply_settings 人工接管暂停字段迁移失败: {migration_e}")
 
             # 创建AI对话历史表
             cursor.execute('''
@@ -1878,6 +1904,7 @@ class DBManager:
         """获取数据库连接，如果已关闭则重新连接"""
         if self.conn is None:
             self.conn = sqlite3.connect(self.db_path, check_same_thread=False)
+            _configure_sqlite(self.conn, "db_manager:reconnect")
         return self.conn
 
     def _log_sql(self, sql: str, params: tuple = None, operation: str = "EXECUTE"):
@@ -2581,6 +2608,17 @@ class DBManager:
                     if 'custom_prompts' in settings:
                         update_parts.append('custom_prompts = ?')
                         values.append(settings['custom_prompts'])
+                    # 人工接管后只暂停 AI（默认关、10 分钟）
+                    if 'manual_reply_ai_pause_enabled' in settings:
+                        update_parts.append('manual_reply_ai_pause_enabled = ?')
+                        values.append(1 if settings['manual_reply_ai_pause_enabled'] else 0)
+                    if 'manual_reply_ai_pause_minutes' in settings:
+                        try:
+                            pause_minutes = int(settings['manual_reply_ai_pause_minutes'])
+                        except (TypeError, ValueError):
+                            pause_minutes = 10
+                        update_parts.append('manual_reply_ai_pause_minutes = ?')
+                        values.append(max(1, min(pause_minutes, 1440)))
                     
                     # 可选字段：只有明确传入时才更新（支持设置为NULL或空字符串）
                     if 'model_name' in settings:
@@ -2649,8 +2687,9 @@ class DBManager:
                      backup_model_name, backup_api_key, backup_base_url, extra_body_json, fallback_reply,
                      banned_words, reasoning_model, request_timeout, max_reply_tokens, temperature,
                      max_discount_percent, max_discount_amount, max_bargain_rounds,
-                     custom_prompts, updated_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+                     custom_prompts, manual_reply_ai_pause_enabled, manual_reply_ai_pause_minutes,
+                     updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
                     ''', (
                         cookie_id,
                         settings.get('ai_enabled', False),
@@ -2673,7 +2712,9 @@ class DBManager:
                         settings.get('max_discount_percent', 10),
                         settings.get('max_discount_amount', 100),
                         settings.get('max_bargain_rounds', 3),
-                        settings.get('custom_prompts', '')
+                        settings.get('custom_prompts', ''),
+                        1 if settings.get('manual_reply_ai_pause_enabled') else 0,
+                        max(1, min(int(settings.get('manual_reply_ai_pause_minutes', 10) or 10), 1440))
                     ))
                 
                 self.conn.commit()
@@ -2702,7 +2743,7 @@ class DBManager:
                        backup_model_name, backup_api_key, backup_base_url, extra_body_json, fallback_reply,
                        banned_words, reasoning_model, request_timeout, max_reply_tokens, temperature,
                        max_discount_percent, max_discount_amount, max_bargain_rounds,
-                       custom_prompts
+                       custom_prompts, manual_reply_ai_pause_enabled, manual_reply_ai_pause_minutes
                 FROM ai_reply_settings WHERE cookie_id = ?
                 ''', (cookie_id,))
 
@@ -2761,6 +2802,8 @@ class DBManager:
                         'max_discount_amount': result[18],
                         'max_bargain_rounds': result[19],
                         'custom_prompts': result[20],
+                        'manual_reply_ai_pause_enabled': bool(result[21]),
+                        'manual_reply_ai_pause_minutes': int(result[22]) if result[22] else 10,
                         'config_sources': {
                             'model_name': 'account' if account_model else 'system',
                             'api_key': 'account' if account_api_key else 'system',
@@ -2792,6 +2835,8 @@ class DBManager:
                         'max_discount_amount': 100,
                         'max_bargain_rounds': 3,
                         'custom_prompts': '',
+                        'manual_reply_ai_pause_enabled': False,
+                        'manual_reply_ai_pause_minutes': 10,
                         'config_sources': {
                             'model_name': 'system',
                             'api_key': 'system',
@@ -2823,6 +2868,8 @@ class DBManager:
                     'max_discount_amount': 100,
                     'max_bargain_rounds': 3,
                     'custom_prompts': '',
+                    'manual_reply_ai_pause_enabled': False,
+                    'manual_reply_ai_pause_minutes': 10,
                     'config_sources': {
                         'model_name': 'fallback',
                         'api_key': 'fallback',

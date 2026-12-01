@@ -253,6 +253,12 @@ xianyu-auto-reply/
 - AI 回复改走异步线程池，修复阻塞事件循环致全账号心跳超时的问题
 - 删除无引用的孪生/死文件：secure_confirm.py、secure_freeshipping.py、old_slider.py、decode_obfuscated.py、update_prompts.py、verify_fix.py
 
+### 2026-12-01 · 可靠性迭代 1（PR-A，经 PM 审核裁剪后合入）
+- **SQLite 读写出错率降低**：所有连接统一开启 `journal_mode=WAL` + `busy_timeout=5000` + `synchronous=NORMAL`，短时锁竞争自动等待而非立刻报错。环境变量 `SQLITE_TUNING=0` 可整体关闭（用于排障）。（原始实现还带了 locked 自动重试，PM 实测复审后移除：在显式事务中 `SQLITE_BUSY_SNAPSHOT` 重试必然无效，且持锁等待最坏可阻塞全部账号约 20 秒。）
+- **暂停键按账号隔离**（缺陷修复）：`AutoReplyPauseManager` 抽到 `utils/reply_pause.py`，键由 `chat_id` 改为 `(cookie_id, chat_id)`。此前账号 A 手动回一句会连带静音账号 B 对同一买家的自动回复（`chat_id` 形如 `userId@goofish`，跨账号会撞键）。
+- **人工接管只停 AI**（默认关）：账号 AI 设置新增「人工回复后只暂停 AI」开关与时长（默认 10 分钟）。开启后手动回复只停该 账号+买家+商品 的 AI 生成，关键词与默认回复照旧。
+- 新增单测：`tests/test_reply_pause.py`、`tests/test_sqlite_tuning.py`。
+
 ### 2025-12
 - 2025-12-30: 修复滑块验证模块日期过期问题，延长有效期至2099年
 - 2025-12-24: 完成安全修复：移除硬编码凭证，增强API密钥管理，限制数据库下载

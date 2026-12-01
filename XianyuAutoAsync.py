@@ -37,73 +37,11 @@ class ConnectionState(Enum):
     CLOSED = "closed"  # 已关闭
 
 
-class AutoReplyPauseManager:
-    """自动回复暂停管理器"""
-    def __init__(self):
-        # 存储每个chat_id的暂停信息 {chat_id: pause_until_timestamp}
-        self.paused_chats = {}
-
-    def pause_chat(self, chat_id: str, cookie_id: str):
-        """暂停指定chat_id的自动回复，使用账号特定的暂停时间"""
-        # 获取账号特定的暂停时间
-        try:
-            from db_manager import db_manager
-            pause_minutes = db_manager.get_cookie_pause_duration(cookie_id)
-        except Exception as e:
-            logger.error(f"获取账号 {cookie_id} 暂停时间失败: {e}，使用默认10分钟")
-            pause_minutes = 10
-
-        # 如果暂停时间为0，表示不暂停
-        if pause_minutes == 0:
-            logger.info(f"【{cookie_id}】检测到手动发出消息，但暂停时间设置为0，不暂停自动回复")
-            return
-
-        pause_duration_seconds = pause_minutes * 60
-        pause_until = time.time() + pause_duration_seconds
-        self.paused_chats[chat_id] = pause_until
-
-        # 计算暂停结束时间
-        end_time = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(pause_until))
-        logger.info(f"【{cookie_id}】检测到手动发出消息，chat_id {chat_id} 自动回复暂停{pause_minutes}分钟，恢复时间: {end_time}")
-
-    def is_chat_paused(self, chat_id: str) -> bool:
-        """检查指定chat_id是否处于暂停状态"""
-        if chat_id not in self.paused_chats:
-            return False
-
-        current_time = time.time()
-        pause_until = self.paused_chats[chat_id]
-
-        if current_time >= pause_until:
-            # 暂停时间已过，移除记录
-            del self.paused_chats[chat_id]
-            return False
-
-        return True
-
-    def get_remaining_pause_time(self, chat_id: str) -> int:
-        """获取指定chat_id剩余暂停时间（秒）"""
-        if chat_id not in self.paused_chats:
-            return 0
-
-        current_time = time.time()
-        pause_until = self.paused_chats[chat_id]
-        remaining = max(0, int(pause_until - current_time))
-
-        return remaining
-
-    def cleanup_expired_pauses(self):
-        """清理已过期的暂停记录"""
-        current_time = time.time()
-        expired_chats = [chat_id for chat_id, pause_until in self.paused_chats.items()
-                        if current_time >= pause_until]
-
-        for chat_id in expired_chats:
-            del self.paused_chats[chat_id]
-
-
-# 全局暂停管理器实例
-pause_manager = AutoReplyPauseManager()
+# 自动回复暂停管理器已抽到 utils/reply_pause.py：
+# 1. 键包含 cookie_id，修掉「账号 A 手动回复把账号 B 同一买家静音」的跨账号误伤；
+# 2. 新增按 账号+买家+商品 的 AI 专用暂停（只停 AI，关键词/默认回复仍生效）。
+# 这里保留同名符号，避免其他模块（含历史脚本）import 失败。
+from utils.reply_pause import AutoReplyPauseManager, pause_manager  # noqa: E402
 
 def log_captcha_event(cookie_id: str, event_type: str, success: bool = None, details: str = ""):
     """
@@ -3995,15 +3933,81 @@ class XianyuLive:
                 f"已失败{failures}/{max_failures}次"
             )
 
+    def _pause_after_manual_message(self, chat_id: str, item_id: str) -> None:
+        """卖家手动发出消息后的暂停策略。
+
+        两种口径：
+        - 默认（账号未开启 manual_reply_ai_pause_enabled）：沿用旧行为，暂停整个会话的
+          自动回复（关键词、默认回复、AI 都停）；
+        - 开启后：只暂停该 账号 + 买家 + 商品 的 AI 生成，关键词与默认回复继续生效。
+          没有买家上下文（如卖家主动发起会话）时退化为整会话暂停，避免 AI 抢答。
+        """
+        try:
+            from db_manager import db_manager
+            settings = db_manager.get_ai_reply_settings(self.cookie_id)
+        except Exception as e:
+            logger.warning(f"【{self.cookie_id}】读取AI暂停设置失败，沿用整会话暂停: {self._safe_str(e)}")
+            settings = {}
+
+        if not settings.get('manual_reply_ai_pause_enabled'):
+            pause_manager.pause_chat(chat_id, self.cookie_id)
+            return
+
+        try:
+            minutes = int(settings.get('manual_reply_ai_pause_minutes') or 10)
+        except (TypeError, ValueError):
+            minutes = 10
+
+        paused = pause_manager.pause_ai_for_manual_message(chat_id, self.cookie_id, item_id, minutes)
+        if not paused:
+            logger.info(
+                f"【{self.cookie_id}】人工回复：未找到买家上下文，退化为整会话暂停自动回复"
+            )
+            pause_manager.pause_chat(chat_id, self.cookie_id)
+            return
+
+        buyer_id, paused_item_id = paused
+        logger.info(
+            f"【{self.cookie_id}】人工回复后仅暂停AI：buyer={buyer_id}, item={paused_item_id or '-'}，"
+            f"{minutes}分钟，关键词与默认回复仍生效"
+        )
+
     async def get_ai_reply(self, send_user_name: str, send_user_id: str, send_message: str, item_id: str, chat_id: str, image_urls: list = None):
         """获取AI回复"""
         try:
             from ai_reply_engine import ai_reply_engine
 
+            # 一次读取AI设置：既用于启用判断，也用于「人工接管后只停AI」的开关
+            try:
+                from db_manager import db_manager as _settings_db
+                ai_settings = _settings_db.get_ai_reply_settings(self.cookie_id)
+            except Exception as settings_err:
+                logger.warning(
+                    f"【{self.cookie_id}】读取AI设置失败，回退到引擎判断: {self._safe_str(settings_err)}"
+                )
+                ai_settings = None
+
             # 检查是否启用AI回复
-            if not ai_reply_engine.is_ai_enabled(self.cookie_id):
+            ai_enabled = (
+                bool(ai_settings.get('ai_enabled'))
+                if ai_settings is not None
+                else ai_reply_engine.is_ai_enabled(self.cookie_id)
+            )
+            if not ai_enabled:
                 logger.warning(f"账号 {self.cookie_id} 未启用AI回复")
                 return None
+
+            # 人工接管后仅暂停 AI（按 账号+买家+商品 精确维度）；关键词与默认回复不受影响
+            if ai_settings is not None and ai_settings.get('manual_reply_ai_pause_enabled'):
+                remaining = pause_manager.get_remaining_ai_pause_time(
+                    self.cookie_id, send_user_id, item_id or ''
+                )
+                if remaining > 0:
+                    logger.info(
+                        f"【{self.cookie_id}】买家 {send_user_id} 商品 {item_id} 处于人工回复AI暂停期，"
+                        f"剩余 {remaining} 秒，跳过AI回复（关键词/默认回复仍生效）"
+                    )
+                    return None
 
             # 从数据库获取商品信息
             from db_manager import db_manager
@@ -8335,8 +8339,8 @@ class XianyuLive:
                 return
 
             # 检查该chat_id是否处于暂停状态
-            if pause_manager.is_chat_paused(chat_id):
-                remaining_time = pause_manager.get_remaining_pause_time(chat_id)
+            if pause_manager.is_chat_paused(chat_id, self.cookie_id):
+                remaining_time = pause_manager.get_remaining_pause_time(chat_id, self.cookie_id)
                 remaining_minutes = remaining_time // 60
                 remaining_seconds = remaining_time % 60
                 logger.info(f"[{msg_time}] 【{self.cookie_id}】【系统】chat_id {chat_id} 自动回复已暂停，剩余时间: {remaining_minutes}分{remaining_seconds}秒")
@@ -8931,12 +8935,17 @@ class XianyuLive:
             if send_user_id == self.myid:
                 logger.info(f"[{msg_time}] 【手动发出】 商品({item_id}): {send_message}")
 
-                # 暂停该chat_id的自动回复10分钟
-                pause_manager.pause_chat(chat_id, self.cookie_id)
+                # 人工接管：默认整会话暂停；开启「人工回复只停AI」时只停该买家该商品的 AI 回复
+                self._pause_after_manual_message(chat_id, item_id)
 
                 return
             else:
                 logger.info(f"[{msg_time}] 【收到】用户: {send_user_name} (ID: {send_user_id}), 商品({item_id}): {send_message}")
+
+                # 记录买家上下文：卖家之后手动回复时消息里只有卖家自己的 ID，
+                # 需要靠这里记下的 (买家, 商品) 才能精确暂停该会话的 AI 回复。
+                if item_id and not str(item_id).startswith('auto_'):
+                    pause_manager.remember_buyer_context(chat_id, self.cookie_id, send_user_id, item_id)
 
                 # 🔔 立即发送消息通知（独立于自动回复功能）
                 # 检查是否为群组消息，如果是群组消息则跳过通知

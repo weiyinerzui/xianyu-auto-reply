@@ -4439,7 +4439,9 @@ def debug_keywords_table_info(current_user: Dict[str, Any] = Depends(get_current
     """调试：检查keywords表结构"""
     try:
         import sqlite3
+        from utils.sqlite_tuning import configure as _configure_sqlite
         conn = sqlite3.connect(db_manager.db_path)
+        _configure_sqlite(conn, "reply_server:debug")
         cursor = conn.cursor()
 
         # 获取表结构信息
@@ -5123,6 +5125,9 @@ class AIReplySettings(BaseModel):
     max_discount_amount: Optional[int] = None
     max_bargain_rounds: Optional[int] = None
     custom_prompts: Optional[str] = None
+    # 人工接管：开启后卖家手动回复只暂停该买家该商品的 AI，关键词/默认回复继续生效
+    manual_reply_ai_pause_enabled: Optional[bool] = None
+    manual_reply_ai_pause_minutes: Optional[int] = None
 
 
 class SuggestionBatchRequest(BaseModel):
@@ -5444,6 +5449,11 @@ def update_ai_reply_settings(cookie_id: str, settings: AIReplySettings, current_
             settings_dict['temperature'] = temperature_value
         if settings_dict.get('banned_words') is not None:
             settings_dict['banned_words'] = str(settings_dict['banned_words'])[:2000]
+        if settings_dict.get('manual_reply_ai_pause_minutes') is not None:
+            pause_minutes = int(settings_dict['manual_reply_ai_pause_minutes'])
+            if not 1 <= pause_minutes <= 1440:
+                raise HTTPException(status_code=400, detail='人工接管暂停时长必须在 1-1440 分钟之间')
+            settings_dict['manual_reply_ai_pause_minutes'] = pause_minutes
         logger.info(
             f"接收到AI回复设置更新请求 {cookie_id}: "
             f"fields={list(settings_dict.keys())}"
