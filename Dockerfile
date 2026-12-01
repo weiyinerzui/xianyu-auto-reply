@@ -16,8 +16,8 @@ FROM node:20-alpine AS frontend-builder
 
 WORKDIR /frontend
 
-# 复制前端依赖文件（pnpm-workspace.yaml 是 pnpm 10 的 onlyBuiltDependencies 配置位置）
-COPY frontend/package.json frontend/pnpm-lock.yaml frontend/pnpm-workspace.yaml ./
+# 复制前端依赖文件
+COPY frontend/package.json frontend/pnpm-lock.yaml ./
 
 # 安装 pnpm 并安装依赖
 # 固定 pnpm 9：与 lockfileVersion 9.0 匹配；pnpm 10 将忽略的构建脚本升级为硬错误
