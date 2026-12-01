@@ -67,6 +67,41 @@ export const clearSystemLogs = (): Promise<ApiResponse> => {
   return post('/admin/logs/clear')
 }
 
+// ========== 登录审计日志 ==========
+
+export interface LoginLog {
+  id: number
+  username: string | null
+  email: string | null
+  client_ip: string | null
+  user_agent: string | null
+  login_type: string
+  success: boolean
+  reason: string | null
+  created_at: string
+}
+
+export interface LoginLogQuery {
+  page?: number
+  limit?: number
+  success?: boolean
+  login_type?: string
+  client_ip?: string
+}
+
+// 获取登录审计日志（后端只记录身份标识与结果，不含密码/验证码）
+export const getLoginLogs = async (params?: LoginLogQuery): Promise<{ success: boolean; data?: LoginLog[]; total?: number }> => {
+  const query = new URLSearchParams()
+  const page = params?.page ?? 1
+  const limit = params?.limit ?? 100
+  query.set('limit', String(limit))
+  query.set('offset', String((page - 1) * limit))
+  if (params?.success !== undefined) query.set('success', String(params.success))
+  if (params?.login_type) query.set('login_type', params.login_type)
+  if (params?.client_ip) query.set('client_ip', params.client_ip)
+  return get<{ success: boolean; data?: LoginLog[]; total?: number }>(`/admin/login-logs?${query.toString()}`)
+}
+
 // ========== 风控日志 ==========
 
 export interface RiskLog {

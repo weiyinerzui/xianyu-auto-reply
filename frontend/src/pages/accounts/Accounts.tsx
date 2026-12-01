@@ -1,5 +1,5 @@
 import { type FormEvent, useCallback, useEffect, useRef, useState } from 'react'
-import { AlertTriangle, Bot, CheckCircle, Clock, Edit2, Eye, EyeOff, Key, Loader2, MessageSquare, Plus, Power, PowerOff, QrCode, RefreshCw, Trash2, X } from 'lucide-react'
+import { AlertTriangle, Bot, CheckCircle, Clock, Edit2, Eye, EyeOff, Key, Loader2, MessageSquare, PackageCheck, Plus, Power, PowerOff, QrCode, RefreshCw, Trash2, X } from 'lucide-react'
 import { addAccount, type AIReplySettings, checkQRLoginStatus, deleteAccount, generateQRLogin, getAccountDetails, getAIReplySettings, getAllAIReplySettings, passwordLogin, updateAccountAutoConfirm, updateAccountCookie, updateAccountLoginInfo, updateAccountPauseDuration, updateAccountRemark, updateAccountStatus, updateAIReplySettings } from '@/api/accounts'
 import { getDefaultReply, getKeywords, updateDefaultReply } from '@/api/keywords'
 import { checkDefaultPassword, testAIConnection, testVisionAIConnection } from '@/api/settings'
@@ -105,6 +105,11 @@ export function Accounts() {
   const [aiRequestTimeout, setAiRequestTimeout] = useState(60)
   const [aiMaxReplyTokens, setAiMaxReplyTokens] = useState(500)
   const [aiTemperature, setAiTemperature] = useState(0.7)
+  // 人工接管：只暂停 AI
+  const [aiManualPauseEnabled, setAiManualPauseEnabled] = useState(false)
+  const [aiManualPauseMinutes, setAiManualPauseMinutes] = useState(10)
+  // 已下单用户禁止 AI 回复
+  const [aiBlockOrderedUsers, setAiBlockOrderedUsers] = useState(false)
   const [aiConfigSources, setAiConfigSources] = useState<Record<string, string>>({})
   const [aiProviderPreset, setAiProviderPreset] = useState('')
   const [testingTextAI, setTestingTextAI] = useState(false)
@@ -556,6 +561,9 @@ export function Accounts() {
     setAiTemperature(0.7)
     setAiConfigSources({})
     setAiProviderPreset('')
+    setAiManualPauseEnabled(false)
+    setAiManualPauseMinutes(10)
+    setAiBlockOrderedUsers(false)
     try {
       const settings = await getAIReplySettings(account.id)
       setAiEnabled(settings.ai_enabled ?? settings.enabled ?? false)
@@ -583,6 +591,9 @@ export function Accounts() {
       setAiMaxReplyTokens(settings.max_reply_tokens ?? 500)
       setAiTemperature(settings.temperature ?? 0.7)
       setAiConfigSources(settings.config_sources ?? {})
+      setAiManualPauseEnabled(settings.manual_reply_ai_pause_enabled ?? false)
+      setAiManualPauseMinutes(settings.manual_reply_ai_pause_minutes ?? 10)
+      setAiBlockOrderedUsers(settings.ai_reply_block_ordered_users ?? false)
     } catch {
       addToast({ type: 'error', message: '加载AI设置失败' })
     } finally {
@@ -620,6 +631,11 @@ export function Accounts() {
         request_timeout: aiRequestTimeout,
         max_reply_tokens: aiMaxReplyTokens,
         temperature: aiTemperature,
+        // 人工接管：只暂停 AI
+        manual_reply_ai_pause_enabled: aiManualPauseEnabled,
+        manual_reply_ai_pause_minutes: aiManualPauseMinutes,
+        // 已下单用户禁止 AI 回复
+        ai_reply_block_ordered_users: aiBlockOrderedUsers,
       })
       // 更新本地状态
       setAccounts(prev => prev.map(a =>
@@ -1550,6 +1566,79 @@ export function Accounts() {
                         />
                       </div>
                     </div>
+                  </div>
+
+                  {/* 人工接管 */}
+                  <div className="border-t border-slate-200 dark:border-slate-700 pt-4 mt-2">
+                    <h3 className="text-sm font-medium text-slate-700 dark:text-slate-300 mb-3">人工接管</h3>
+                    <div className="flex items-center justify-between py-2">
+                      <div>
+                        <p className="font-medium text-slate-900 dark:text-slate-100 flex items-center gap-2">
+                          <MessageSquare className="w-4 h-4 text-emerald-500" />
+                          人工回复后只暂停 AI
+                        </p>
+                        <p className="text-xs text-slate-500 dark:text-slate-400">
+                          开启后你手动回一句，只有该买家该商品的 AI 停手，关键词与默认回复照旧
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setAiManualPauseEnabled(!aiManualPauseEnabled)}
+                        className={`relative inline-flex h-6 w-11 items-center rounded-full transition-colors ${aiManualPauseEnabled ? 'bg-blue-600' : 'bg-slate-300 dark:bg-slate-600'
+                          }`}
+                      >
+                        <span
+                          className={`inline-block h-4 w-4 transform rounded-full bg-white transition-transform ${aiManualPauseEnabled ? 'translate-x-6' : 'translate-x-1'
+                            }`}
+                        />
+                      </button>
+                    </div>
+                    {aiManualPauseEnabled && (
+                      <div className="input-group">
+                        <label className="input-label text-xs">暂停时长（分钟）</label>
+                        <input
+                          type="number"
+                          min="1"
+                          max="1440"
+                          value={aiManualPauseMinutes}
+                          onChange={(e) => setAiManualPauseMinutes(parseInt(e.target.value) || 10)}
+                          className="input-ios"
+                        />
+                        <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                          默认 10 分钟，范围 1-1440。关闭该开关时，手动回复会暂停整个会话的全部自动回复。
+                        </p>
+                      </div>
+                    )}
+                  </div>
+
+                  {/* 已下单用户 */}
+                  <div className="border-t border-slate-200 dark:border-slate-700 pt-4 mt-2">
+                    <h3 className="text-sm font-medium text-slate-700 dark:text-slate-300 mb-3">已下单用户</h3>
+                    <div className="flex items-center justify-between py-2">
+                      <div>
+                        <p className="font-medium text-slate-900 dark:text-slate-100 flex items-center gap-2">
+                          <PackageCheck className="w-4 h-4 text-blue-500" />
+                          已下单用户不走 AI
+                        </p>
+                        <p className="text-xs text-slate-500 dark:text-slate-400">
+                          开启后，该账号下已有订单的买家不再生成 AI 回复，改为默认回复兜底
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setAiBlockOrderedUsers(!aiBlockOrderedUsers)}
+                        className={`relative inline-flex h-6 w-11 items-center rounded-full transition-colors ${aiBlockOrderedUsers ? 'bg-blue-600' : 'bg-slate-300 dark:bg-slate-600'
+                          }`}
+                      >
+                        <span
+                          className={`inline-block h-4 w-4 transform rounded-full bg-white transition-transform ${aiBlockOrderedUsers ? 'translate-x-6' : 'translate-x-1'
+                            }`}
+                        />
+                      </button>
+                    </div>
+                    <p className="text-xs text-slate-500 dark:text-slate-400">
+                      订单识别依赖本系统的订单表；历史订单缺失时判断可能不准，请结合实际使用情况开启
+                    </p>
                   </div>
 
                   {/* 输出护栏与模型参数 */}

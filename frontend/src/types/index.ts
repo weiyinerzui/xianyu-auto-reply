@@ -175,6 +175,8 @@ export interface MessageNotification {
   channel_id: number
   channel_name?: string
   enabled: boolean
+  // 事件类型订阅（逗号分隔：chat,delivery,account；历史数据可能缺省=全订阅）
+  notify_types?: string
 }
 
 // 系统设置相关类型

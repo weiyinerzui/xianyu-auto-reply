@@ -20,7 +20,9 @@ WORKDIR /frontend
 COPY frontend/package.json frontend/pnpm-lock.yaml ./
 
 # 安装 pnpm 并安装依赖
-RUN npm install -g pnpm && pnpm install --frozen-lockfile
+# 固定 pnpm 9：与 lockfileVersion 9.0 匹配；pnpm 10 将忽略的构建脚本升级为硬错误
+# （ERR_PNPM_IGNORED_BUILDS）且不再读 package.json 的 pnpm 字段，会直接构建失败
+RUN npm install -g pnpm@9 && pnpm install --frozen-lockfile
 
 # 复制前端源码并构建
 COPY frontend/ ./

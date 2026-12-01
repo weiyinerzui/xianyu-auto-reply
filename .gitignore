@@ -780,7 +780,12 @@ checkpoints/**
 # AI agent相关文件
 .agents/
 .claude/
-docs/
+# docs 目录默认不入库，但保留下方显式豁免（!docs/...）的取回能力：
+# 用 docs/ 会把目录本身排除，任何 ! 豁免都会失效；必须用 docs/*
+docs/*
+!docs/*.md
+!docs/upstream-audit/
+!docs/upstream-audit/*.md
 videos/
 
 

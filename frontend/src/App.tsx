@@ -23,9 +23,11 @@ import { IntentStats } from '@/pages/admin/IntentStats'
 import { ItemReplies } from '@/pages/item-replies/ItemReplies'
 import { ItemMemory } from '@/pages/memory/ItemMemory'
 import { ItemSearch } from '@/pages/search/ItemSearch'
+import { ListingMonitor } from '@/pages/monitor/ListingMonitor'
 import { Users } from '@/pages/admin/Users'
 import { Logs } from '@/pages/admin/Logs'
 import { RiskLogs } from '@/pages/admin/RiskLogs'
+import { LoginLogs } from '@/pages/admin/LoginLogs'
 import { DataManagement } from '@/pages/admin/DataManagement'
 import { DisclaimerModal } from '@/components/common/DisclaimerModal'
 import { verifyToken } from '@/api/auth'
@@ -165,6 +167,7 @@ function App() {
           <Route path="notification-channels" element={<NotificationChannels />} />
           <Route path="message-notifications" element={<MessageNotifications />} />
           <Route path="item-search" element={<ItemSearch />} />
+          <Route path="listing-monitor" element={<ListingMonitor />} />
           <Route path="settings" element={<Settings />} />
           <Route path="message-filters" element={<MessageFilters />} />
           <Route path="quick-phrases" element={<QuickPhrases />} />
@@ -175,6 +178,7 @@ function App() {
           <Route path="admin/users" element={<Users />} />
           <Route path="admin/logs" element={<Logs />} />
           <Route path="admin/risk-logs" element={<RiskLogs />} />
+          <Route path="admin/login-logs" element={<LoginLogs />} />
           <Route path="admin/data" element={<DataManagement />} />
           <Route path="admin/auto-reply-logs" element={<AutoReplyLogs />} />
           <Route path="admin/intent-stats" element={<IntentStats />} />

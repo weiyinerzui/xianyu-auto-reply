@@ -1,8 +1,8 @@
 import { useState, useEffect } from 'react'
 import type { FormEvent } from 'react'
 import { motion } from 'framer-motion'
-import { Bell, RefreshCw, Plus, Edit2, Trash2, Send, Settings, MessageCircle, Mail, Link, Smartphone, X, Loader2 } from 'lucide-react'
-import { getNotificationChannels, deleteNotificationChannel, updateNotificationChannel, testNotificationChannel, addNotificationChannel } from '@/api/notifications'
+import { Bell, RefreshCw, Plus, Edit2, Trash2, Send, Settings, MessageCircle, Mail, Link, Smartphone, X, Loader2, FileText, Check } from 'lucide-react'
+import { getNotificationChannels, deleteNotificationChannel, updateNotificationChannel, testNotificationChannel, addNotificationChannel, validateNotificationTemplate, TEMPLATE_TYPES } from '@/api/notifications'
 import { useUIStore } from '@/store/uiStore'
 import { useAuthStore } from '@/store/authStore'
 import { PageLoading } from '@/components/common/Loading'
@@ -36,6 +36,11 @@ export function NotificationChannels() {
   const [formName, setFormName] = useState('')
   const [formConfig, setFormConfig] = useState('')
   const [formEnabled, setFormEnabled] = useState(true)
+  // 通知模板（D2）：type -> 模板文本，空串表示未配置（使用系统默认正文）
+  const [formTemplates, setFormTemplates] = useState<Record<string, string>>({
+    chat: '', delivery: '', account: '',
+  })
+  const [validating, setValidating] = useState<string | null>(null)
   const [saving, setSaving] = useState(false)
 
   const loadChannels = async () => {
@@ -123,6 +128,7 @@ export function NotificationChannels() {
     setFormName(typeConfig?.label || '')
     setFormConfig('')
     setFormEnabled(true)
+    setFormTemplates({ chat: '', delivery: '', account: '' })
     setIsModalOpen(true)
   }
 
@@ -131,9 +137,61 @@ export function NotificationChannels() {
     setSelectedType(channel.type as ChannelType)
     setEditingChannel(channel)
     setFormName(channel.name)
-    setFormConfig(JSON.stringify(channel.config || {}, null, 2))
+    // 模板配置从渠道 config 中拆出单独编辑，JSON 区不重复展示
+    const config = { ...(channel.config || {}) } as Record<string, unknown>
+    const templates: Record<string, string> = { chat: '', delivery: '', account: '' }
+    for (const item of TEMPLATE_TYPES) {
+      const stored = config[item.configKey]
+      if (typeof stored === 'string' && stored.trim()) {
+        templates[item.type] = stored
+      }
+      delete config[item.configKey]
+    }
+    setFormTemplates(templates)
+    setFormConfig(JSON.stringify(config, null, 2))
     setFormEnabled(channel.enabled)
     setIsModalOpen(true)
+  }
+
+  // 单个模板立即调后端校验
+  const handleValidateTemplate = async (type: 'chat' | 'delivery' | 'account') => {
+    const template = formTemplates[type] || ''
+    if (!template.trim()) {
+      addToast({ type: 'info', message: '模板为空，将使用系统默认正文' })
+      return
+    }
+    setValidating(type)
+    try {
+      const result = await validateNotificationTemplate(type, template)
+      if (result.valid) {
+        addToast({ type: 'success', message: '模板校验通过' })
+      } else {
+        addToast({ type: 'error', message: result.error || '模板无效' })
+      }
+    } catch {
+      addToast({ type: 'error', message: '校验请求失败' })
+    } finally {
+      setValidating(null)
+    }
+  }
+
+  // 保存前逐个校验非空模板（全部通过才提交）
+  const validateAllTemplates = async (): Promise<boolean> => {
+    for (const item of TEMPLATE_TYPES) {
+      const template = formTemplates[item.type] || ''
+      if (!template.trim()) continue
+      try {
+        const result = await validateNotificationTemplate(item.type, template)
+        if (!result.valid) {
+          addToast({ type: 'error', message: `${item.label}无效：${result.error}` })
+          return false
+        }
+      } catch {
+        addToast({ type: 'error', message: '模板校验请求失败' })
+        return false
+      }
+    }
+    return true
   }
 
   const closeModal = () => {
@@ -162,6 +220,16 @@ export function NotificationChannels() {
           return
         }
       }
+
+      // 模板保存前逐个后端校验，通过后合入渠道配置
+      if (!(await validateAllTemplates())) {
+        setSaving(false)
+        return
+      }
+      const templateEntries = TEMPLATE_TYPES
+        .map((item) => [item.configKey, formTemplates[item.type] || ''] as const)
+        .filter(([, value]) => value.trim() !== '')
+      config = Object.assign(config, Object.fromEntries(templateEntries))
 
       const data = {
         name: formName.trim(),
@@ -386,6 +454,43 @@ export function NotificationChannels() {
                   <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
                     {getConfigHint(selectedType)}
                   </p>
+                </div>
+                {/* 通知模板编辑（D2） */}
+                <div className="space-y-3 border-t border-slate-200 dark:border-slate-700 pt-3">
+                  <p className="text-sm font-medium text-slate-700 dark:text-slate-200">通知模板（可选）</p>
+                  <p className="text-xs text-slate-500 dark:text-slate-400">
+                    留空使用系统默认正文；占位符格式 {'{{变量名}}'}
+                  </p>
+                  {TEMPLATE_TYPES.map((item) => (
+                    <div key={item.type}>
+                      <div className="flex items-center justify-between">
+                        <label className="input-label mb-0">{item.label}</label>
+                        <button
+                          type="button"
+                          onClick={() => handleValidateTemplate(item.type)}
+                          className="text-xs px-2 py-1 rounded border border-blue-300 dark:border-blue-600 text-blue-600 dark:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-900/30 disabled:opacity-50"
+                          disabled={validating === item.type}
+                        >
+                          {validating === item.type ? (
+                            <Loader2 className="w-3 h-3 inline animate-spin" />
+                          ) : (
+                            <Check className="w-3 h-3 inline" />
+                          )}
+                          校验
+                        </button>
+                      </div>
+                      <textarea
+                        value={formTemplates[item.type] || ''}
+                        onChange={(e) => setFormTemplates((prev) => ({ ...prev, [item.type]: e.target.value }))}
+                        className="input-ios h-20 resize-none text-sm"
+                        placeholder={`如：买家 {{buyer_nick}}：{{message}}`}
+                      />
+                      <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                        <FileText className="w-3 h-3 inline mr-1" />
+                        可用变量：{item.variables}
+                      </p>
+                    </div>
+                  ))}
                 </div>
                 <div className="flex items-center justify-between">
                   <span className="text-sm font-medium text-slate-700 dark:text-slate-200">启用此渠道</span>

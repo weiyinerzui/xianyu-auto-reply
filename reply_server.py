@@ -27,6 +27,7 @@ from utils import knowledge_base_builder
 from utils.qr_login import qr_login_manager
 from utils.xianyu_utils import trans_cookies
 from utils.image_utils import image_manager
+from utils import login_audit
 
 from loguru import logger
 
@@ -643,9 +644,8 @@ async def register_route():
 
 
 
-# 登录接口
-@app.post('/login')
-async def login(request: LoginRequest, req: Request = None):
+# 登录接口实现（入口层由下方 login 路由负责黑名单与审计）
+async def _login_impl(request: LoginRequest, req: Request = None):
     from db_manager import db_manager
     
     # 获取客户端IP（安全修复：登录失败锁定）
@@ -798,6 +798,43 @@ async def login(request: LoginRequest, req: Request = None):
             success=False,
             message="请提供有效的登录信息"
         )
+
+
+# 登录接口（入口层：IP 黑名单 + 登录审计）
+def _login_type_of(request: LoginRequest) -> str:
+    """归一登录方式，仅用于审计，不涉及凭证内容。"""
+    if request.email and request.verification_code:
+        return 'email_code'
+    if request.email and request.password:
+        return 'email_password'
+    return 'password'
+
+
+@app.post('/login')
+async def login(request: LoginRequest, req: Request = None):
+    client_ip = login_audit.client_ip_from_request(req)
+    user_agent = login_audit.user_agent_from_request(req)
+    login_type = _login_type_of(request)
+
+    if login_audit.is_ip_denied(client_ip):
+        reason = "访问被拒绝，请联系管理员"
+        logger.warning(f"【{client_ip}】登录被 IP 黑名单拦截")
+        login_audit.record_login_event(
+            username=request.username, email=request.email,
+            client_ip=client_ip, user_agent=user_agent,
+            login_type=login_type, success=False, reason='IP 黑名单',
+        )
+        return LoginResponse(success=False, message=reason)
+
+    response = await _login_impl(request, req)
+    login_audit.record_login_event(
+        username=request.username, email=request.email,
+        client_ip=client_ip, user_agent=user_agent,
+        login_type=login_type,
+        success=bool(getattr(response, 'success', False)),
+        reason=None if getattr(response, 'success', False) else getattr(response, 'message', ''),
+    )
+    return response
 
 
 # 验证token接口
@@ -1151,9 +1188,8 @@ async def geetest_validate(request: GeetestValidateRequest):
         )
 
 
-# 发送验证码接口（需要先验证图形验证码）
-@app.post('/send-verification-code')
-async def send_verification_code(request: SendCodeRequest):
+# 发送验证码接口实现（入口层由下方路由负责黑名单/限流/审计）
+async def _send_verification_code_impl(request: SendCodeRequest):
     from db_manager import db_manager
 
     try:
@@ -1219,9 +1255,41 @@ async def send_verification_code(request: SendCodeRequest):
         )
 
 
-# 用户注册接口
-@app.post('/register')
-async def register(request: RegisterRequest):
+# 发送验证码接口（入口层：IP 黑名单 + IP/邮箱限流 + 审计）
+@app.post('/send-verification-code')
+async def send_verification_code(request: SendCodeRequest, req: Request = None):
+    client_ip = login_audit.client_ip_from_request(req)
+    user_agent = login_audit.user_agent_from_request(req)
+
+    if login_audit.is_ip_denied(client_ip):
+        logger.warning(f"【{client_ip}】发送验证码被 IP 黑名单拦截")
+        login_audit.record_login_event(
+            email=request.email, client_ip=client_ip, user_agent=user_agent,
+            login_type='send_code', success=False, reason='IP 黑名单',
+        )
+        return SendCodeResponse(success=False, message="访问被拒绝，请联系管理员")
+
+    allowed, _blocked = login_audit.check_send_code_allowed(client_ip, request.email)
+    if not allowed:
+        logger.warning(f"【{client_ip}】发送验证码过于频繁: {request.email}")
+        login_audit.record_login_event(
+            email=request.email, client_ip=client_ip, user_agent=user_agent,
+            login_type='send_code', success=False, reason='发送频率超限',
+        )
+        return SendCodeResponse(success=False, message="验证码发送过于频繁，请稍后再试")
+
+    response = await _send_verification_code_impl(request)
+    login_audit.record_login_event(
+        email=request.email, client_ip=client_ip, user_agent=user_agent,
+        login_type='send_code',
+        success=bool(getattr(response, 'success', False)),
+        reason=None if getattr(response, 'success', False) else getattr(response, 'message', ''),
+    )
+    return response
+
+
+# 用户注册接口实现（入口层由下方路由负责黑名单/限流/审计）
+async def _register_impl(request: RegisterRequest):
     from db_manager import db_manager
 
     # 检查注册是否开启
@@ -1282,6 +1350,46 @@ async def register(request: RegisterRequest):
             success=False,
             message="注册失败，请稍后重试"
         )
+
+
+# 用户注册接口（入口层：IP 黑名单 + IP/邮箱限流 + 审计）
+@app.post('/register')
+async def register(request: RegisterRequest, req: Request = None):
+    from db_manager import db_manager
+
+    client_ip = login_audit.client_ip_from_request(req)
+    user_agent = login_audit.user_agent_from_request(req)
+
+    if login_audit.is_ip_denied(client_ip):
+        logger.warning(f"【{client_ip}】注册被 IP 黑名单拦截")
+        login_audit.record_login_event(
+            username=request.username, email=request.email,
+            client_ip=client_ip, user_agent=user_agent,
+            login_type='register', success=False, reason='IP 黑名单',
+        )
+        return RegisterResponse(success=False, message="访问被拒绝，请联系管理员")
+
+    # 注册关闭时不占用限流额度，交给实现返回明确提示
+    if db_manager.get_system_setting('registration_enabled') == 'true':
+        allowed, _blocked = login_audit.check_register_allowed(client_ip, request.email)
+        if not allowed:
+            logger.warning(f"【{client_ip}】注册过于频繁: {request.email}")
+            login_audit.record_login_event(
+                username=request.username, email=request.email,
+                client_ip=client_ip, user_agent=user_agent,
+                login_type='register', success=False, reason='注册频率超限',
+            )
+            return RegisterResponse(success=False, message="注册过于频繁，请稍后再试")
+
+    response = await _register_impl(request)
+    login_audit.record_login_event(
+        username=request.username, email=request.email,
+        client_ip=client_ip, user_agent=user_agent,
+        login_type='register',
+        success=bool(getattr(response, 'success', False)),
+        reason=None if getattr(response, 'success', False) else getattr(response, 'message', ''),
+    )
+    return response
 
 
 # ------------------------- 发送消息接口 -------------------------
@@ -1487,6 +1595,20 @@ class NotificationChannelIn(BaseModel):
     config: str
 
 
+def _validate_channel_templates(config: str) -> None:
+    """校验渠道配置 JSON 里的通知模板，非法时拖 400（D2 入库前校验）"""
+    import json
+    from utils.notification_template import validate_notification_templates
+    try:
+        config_data = json.loads(config) if config else None
+    except (json.JSONDecodeError, TypeError):
+        return  # 模板之外的非 JSON 配置沿用旧兼容逻辑，不在此拦截
+    if isinstance(config_data, dict):
+        error = validate_notification_templates(config_data)
+        if error:
+            raise HTTPException(status_code=400, detail=error)
+
+
 class NotificationChannelUpdate(BaseModel):
     name: str
     config: str
@@ -1496,6 +1618,7 @@ class NotificationChannelUpdate(BaseModel):
 class MessageNotificationIn(BaseModel):
     channel_id: int
     enabled: bool = True
+    notify_types: Optional[str] = None
 
 
 class SystemSettingIn(BaseModel):
@@ -2924,6 +3047,7 @@ def create_notification_channel(channel_data: NotificationChannelIn, current_use
     from db_manager import db_manager
     try:
         user_id = current_user['user_id']
+        _validate_channel_templates(channel_data.config)
         channel_id = db_manager.create_notification_channel(
             channel_data.name,
             channel_data.type,
@@ -2931,6 +3055,8 @@ def create_notification_channel(channel_data: NotificationChannelIn, current_use
             user_id
         )
         return {'msg': 'notification channel created', 'id': channel_id}
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
 
@@ -2955,6 +3081,7 @@ def update_notification_channel(channel_id: int, channel_data: NotificationChann
     """更新通知渠道"""
     from db_manager import db_manager
     try:
+        _validate_channel_templates(channel_data.config)
         success = db_manager.update_notification_channel(
             channel_id,
             channel_data.name,
@@ -3027,7 +3154,7 @@ def get_account_notifications(cid: str, current_user: Dict[str, Any] = Depends(g
 
 @app.post('/message-notifications/{cid}')
 def set_message_notification(cid: str, notification_data: MessageNotificationIn, current_user: Dict[str, Any] = Depends(get_current_user)):
-    """设置账号的消息通知"""
+    """设置账号的消息通知（含事件类型订阅）"""
     from db_manager import db_manager
     try:
         # 检查cookie是否属于当前用户
@@ -3042,7 +3169,16 @@ def set_message_notification(cid: str, notification_data: MessageNotificationIn,
         if not channel:
             raise HTTPException(status_code=404, detail='通知渠道不存在')
 
-        success = db_manager.set_message_notification(cid, notification_data.channel_id, notification_data.enabled)
+        notify_types = None
+        if notification_data.notify_types is not None:
+            try:
+                from utils.notification_types import NotificationTypeValueError, normalize_notification_types
+                notify_types = ','.join(normalize_notification_types(notification_data.notify_types))
+            except NotificationTypeValueError as e:
+                raise HTTPException(status_code=400, detail=str(e))
+
+        success = db_manager.set_message_notification(cid, notification_data.channel_id,
+                                                      notification_data.enabled, notify_types)
         if success:
             return {'msg': 'message notification set'}
         else:
@@ -3051,6 +3187,24 @@ def set_message_notification(cid: str, notification_data: MessageNotificationIn,
         raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+
+
+# ------------------------- 通知模板校验接口 -------------------------
+
+class NotificationTemplateValidateIn(BaseModel):
+    type: str
+    template: str
+
+
+@app.post('/notification-templates/validate')
+def validate_notification_template_route(data: NotificationTemplateValidateIn,
+                                         _: None = Depends(require_auth)):
+    """校验通知模板（前端保存前调用）"""
+    from utils.notification_template import validate_notification_template
+    error = validate_notification_template(data.template, data.type)
+    if error:
+        return {'valid': False, 'error': error}
+    return {'valid': True, 'error': ''}
 
 
 @app.delete('/message-notifications/account/{cid}')
@@ -3131,6 +3285,12 @@ def update_system_setting(key: str, setting_data: SystemSettingIn, _: None = Dep
 
         success = db_manager.set_system_setting(key, setting_data.value, setting_data.description)
         if success:
+            # 认证相关设置改了要让限流/黑名单缓存立刻失效，否则最多延迟 60 秒
+            if key.startswith('auth_'):
+                login_audit.clear_settings_cache()
+            if key == 'blocked_message_ids':
+                from utils.message_guards import clear_cache as clear_blocked_ids_cache
+                clear_blocked_ids_cache()
             return {'msg': 'system setting updated'}
         else:
             raise HTTPException(status_code=400, detail='更新失败')
@@ -3188,10 +3348,147 @@ async def trigger_scheduled_task(task_code: str, _: None = Depends(require_auth)
     """手动触发定时任务"""
     try:
         from utils.scheduler.global_runner import global_task_runner
-        if task_code in ('db_backup', 'delivery_timeout'):
+        if task_code in ('db_backup', 'delivery_timeout', 'listing_monitor', 'redelivery'):
             result = await global_task_runner.trigger_task(task_code)
             return {'success': True, 'message': result}
         return {'success': False, 'message': f'任务 {task_code} 为实例级任务，无法手动触发'}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+# ------------------------- 商品监控接口 -------------------------
+
+class ListingMonitorTaskIn(BaseModel):
+    cookie_id: str
+    keyword: str
+    monitor_type: str = "new"
+    price_min: Optional[float] = None
+    price_max: Optional[float] = None
+    sort_str: str = ""
+    enabled: bool = True
+
+
+class ListingMonitorTaskUpdate(BaseModel):
+    keyword: Optional[str] = None
+    monitor_type: Optional[str] = None
+    price_min: Optional[float] = None
+    price_max: Optional[float] = None
+    sort_str: Optional[str] = None
+    enabled: Optional[bool] = None
+
+
+def _validate_listing_monitor_payload(monitor_type: Optional[str], price_min: Optional[float],
+                                      price_max: Optional[float], sort_str: Optional[str]) -> None:
+    """校验监控任务的枚举值与价格区间，非法时拖 400"""
+    from utils.listing_monitor import SORT_PRESETS, VALID_MONITOR_TYPES
+    if monitor_type is not None and monitor_type not in VALID_MONITOR_TYPES:
+        raise HTTPException(status_code=400, detail=f"监控类型仅支持 {'/'.join(VALID_MONITOR_TYPES)}")
+    if price_min is not None and price_min < 0:
+        raise HTTPException(status_code=400, detail='最低价格不能为负数')
+    if price_max is not None and price_max < 0:
+        raise HTTPException(status_code=400, detail='最高价格不能为负数')
+    if price_min is not None and price_max is not None and price_min > price_max:
+        raise HTTPException(status_code=400, detail='价格区间无效：最低价不能高于最高价')
+    if sort_str is not None and sort_str not in SORT_PRESETS:
+        raise HTTPException(status_code=400, detail=f"排序方式仅支持 {'/'.join(SORT_PRESETS)}")
+
+
+def _get_user_cookie_ids(current_user: Dict[str, Any]) -> Dict[str, str]:
+    """获取当前用户名下的 Cookie（id -> value），用于归属校验"""
+    from db_manager import db_manager
+    return db_manager.get_all_cookies(current_user['user_id'])
+
+
+@app.get('/listing-monitor/tasks')
+def get_listing_monitor_tasks(current_user: Dict[str, Any] = Depends(get_current_user)):
+    """获取当前用户所有账号的商品监控任务"""
+    from utils.listing_monitor import get_tasks_by_cookies
+    try:
+        user_cookies = _get_user_cookie_ids(current_user)
+        return {'tasks': get_tasks_by_cookies(list(user_cookies.keys()))}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post('/listing-monitor/tasks')
+def create_listing_monitor_task(task_data: ListingMonitorTaskIn,
+                                current_user: Dict[str, Any] = Depends(get_current_user)):
+    """创建商品监控任务"""
+    from utils.listing_monitor import create_task
+    try:
+        user_cookies = _get_user_cookie_ids(current_user)
+        if task_data.cookie_id not in user_cookies:
+            raise HTTPException(status_code=403, detail='无权限操作该 Cookie')
+        if not task_data.keyword.strip():
+            raise HTTPException(status_code=400, detail='关键词不能为空')
+        _validate_listing_monitor_payload(task_data.monitor_type, task_data.price_min,
+                                          task_data.price_max, task_data.sort_str)
+        task_id = create_task(task_data.cookie_id, task_data.keyword.strip(), task_data.monitor_type,
+                              task_data.price_min, task_data.price_max, task_data.sort_str,
+                              task_data.enabled)
+        if task_id is None:
+            raise HTTPException(status_code=400, detail='创建失败')
+        return {'msg': 'listing monitor task created', 'id': task_id}
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.put('/listing-monitor/tasks/{task_id}')
+def update_listing_monitor_task(task_id: int, data: ListingMonitorTaskUpdate,
+                                current_user: Dict[str, Any] = Depends(get_current_user)):
+    """更新商品监控任务（含启停）；未提供的字段沿用原值，价格区间可显式传 null 清空"""
+    from utils.listing_monitor import update_task
+    try:
+        task = _get_owned_listing_monitor_task(task_id, current_user)
+        if data.keyword is not None:
+            final_keyword = data.keyword.strip()
+            if not final_keyword:
+                raise HTTPException(status_code=400, detail='关键词不能为空')
+        else:
+            final_keyword = task['keyword']
+        monitor_type = data.monitor_type if data.monitor_type is not None else task['monitor_type']
+        price_min = data.price_min if data.price_min is not None else task['price_min']
+        price_max = data.price_max if data.price_max is not None else task['price_max']
+        sort_str = data.sort_str if data.sort_str is not None else task['sort_str']
+        enabled = data.enabled if data.enabled is not None else task['enabled']
+        _validate_listing_monitor_payload(monitor_type, price_min, price_max, sort_str)
+        success = update_task(task_id, keyword=final_keyword, monitor_type=monitor_type,
+                              price_min=price_min, price_max=price_max,
+                              sort_str=sort_str, enabled=enabled)
+        if not success:
+            raise HTTPException(status_code=404, detail='监控任务不存在')
+        return {'msg': 'listing monitor task updated'}
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+def _get_owned_listing_monitor_task(task_id: int, current_user: Dict[str, Any]) -> Dict[str, Any]:
+    """读取监控任务并校验其账号属于当前用户，不存在或越权时拖 404/403"""
+    from utils.listing_monitor import get_task
+    task = get_task(task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail='监控任务不存在')
+    user_cookies = _get_user_cookie_ids(current_user)
+    if task['cookie_id'] not in user_cookies:
+        raise HTTPException(status_code=403, detail='无权限操作该监控任务')
+    return task
+
+
+@app.delete('/listing-monitor/tasks/{task_id}')
+def delete_listing_monitor_task(task_id: int, current_user: Dict[str, Any] = Depends(get_current_user)):
+    """删除商品监控任务（连带价格快照）"""
+    from utils.listing_monitor import delete_task
+    try:
+        _get_owned_listing_monitor_task(task_id, current_user)
+        if not delete_task(task_id):
+            raise HTTPException(status_code=404, detail='监控任务不存在')
+        return {'msg': 'listing monitor task deleted'}
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -4439,7 +4736,9 @@ def debug_keywords_table_info(current_user: Dict[str, Any] = Depends(get_current
     """调试：检查keywords表结构"""
     try:
         import sqlite3
+        from utils.sqlite_tuning import configure as _configure_sqlite
         conn = sqlite3.connect(db_manager.db_path)
+        _configure_sqlite(conn, "reply_server:debug")
         cursor = conn.cursor()
 
         # 获取表结构信息
@@ -5123,6 +5422,11 @@ class AIReplySettings(BaseModel):
     max_discount_amount: Optional[int] = None
     max_bargain_rounds: Optional[int] = None
     custom_prompts: Optional[str] = None
+    # 人工接管：开启后卖家手动回复只暂停该买家该商品的 AI，关键词/默认回复继续生效
+    manual_reply_ai_pause_enabled: Optional[bool] = None
+    manual_reply_ai_pause_minutes: Optional[int] = None
+    # 已下单用户禁止 AI 回复（默认关闭；命中后落默认回复）
+    ai_reply_block_ordered_users: Optional[bool] = None
 
 
 class SuggestionBatchRequest(BaseModel):
@@ -5444,6 +5748,11 @@ def update_ai_reply_settings(cookie_id: str, settings: AIReplySettings, current_
             settings_dict['temperature'] = temperature_value
         if settings_dict.get('banned_words') is not None:
             settings_dict['banned_words'] = str(settings_dict['banned_words'])[:2000]
+        if settings_dict.get('manual_reply_ai_pause_minutes') is not None:
+            pause_minutes = int(settings_dict['manual_reply_ai_pause_minutes'])
+            if not 1 <= pause_minutes <= 1440:
+                raise HTTPException(status_code=400, detail='人工接管暂停时长必须在 1-1440 分钟之间')
+            settings_dict['manual_reply_ai_pause_minutes'] = pause_minutes
         logger.info(
             f"接收到AI回复设置更新请求 {cookie_id}: "
             f"fields={list(settings_dict.keys())}"
@@ -6122,6 +6431,38 @@ async def get_admin_risk_control_logs(
 
     except Exception as e:
         log_with_user('error', f"查询风控日志失败: {str(e)}", admin_user)
+        return {"success": False, "message": f"查询失败: {str(e)}", "data": [], "total": 0}
+
+
+@app.get('/admin/login-logs')
+async def get_admin_login_logs(
+    success: bool = None,
+    login_type: str = None,
+    client_ip: str = None,
+    limit: int = 100,
+    offset: int = 0,
+    admin_user: Dict[str, Any] = Depends(require_admin)
+):
+    """获取登录审计日志（管理员专用，只读）"""
+    try:
+        limit = max(1, min(int(limit), 500))
+        offset = max(0, int(offset))
+        logs = db_manager.get_login_logs(
+            limit=limit, offset=offset, success=success,
+            login_type=login_type, client_ip=client_ip,
+        )
+        total_count = db_manager.get_login_logs_count(
+            success=success, login_type=login_type, client_ip=client_ip,
+        )
+        return {
+            "success": True,
+            "data": logs,
+            "total": total_count,
+            "limit": limit,
+            "offset": offset,
+        }
+    except Exception as e:
+        logger.error(f"查询登录日志失败: {e}")
         return {"success": False, "message": f"查询失败: {str(e)}", "data": [], "total": 0}
 
 

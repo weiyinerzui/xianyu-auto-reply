@@ -37,73 +37,11 @@ class ConnectionState(Enum):
     CLOSED = "closed"  # 已关闭
 
 
-class AutoReplyPauseManager:
-    """自动回复暂停管理器"""
-    def __init__(self):
-        # 存储每个chat_id的暂停信息 {chat_id: pause_until_timestamp}
-        self.paused_chats = {}
-
-    def pause_chat(self, chat_id: str, cookie_id: str):
-        """暂停指定chat_id的自动回复，使用账号特定的暂停时间"""
-        # 获取账号特定的暂停时间
-        try:
-            from db_manager import db_manager
-            pause_minutes = db_manager.get_cookie_pause_duration(cookie_id)
-        except Exception as e:
-            logger.error(f"获取账号 {cookie_id} 暂停时间失败: {e}，使用默认10分钟")
-            pause_minutes = 10
-
-        # 如果暂停时间为0，表示不暂停
-        if pause_minutes == 0:
-            logger.info(f"【{cookie_id}】检测到手动发出消息，但暂停时间设置为0，不暂停自动回复")
-            return
-
-        pause_duration_seconds = pause_minutes * 60
-        pause_until = time.time() + pause_duration_seconds
-        self.paused_chats[chat_id] = pause_until
-
-        # 计算暂停结束时间
-        end_time = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(pause_until))
-        logger.info(f"【{cookie_id}】检测到手动发出消息，chat_id {chat_id} 自动回复暂停{pause_minutes}分钟，恢复时间: {end_time}")
-
-    def is_chat_paused(self, chat_id: str) -> bool:
-        """检查指定chat_id是否处于暂停状态"""
-        if chat_id not in self.paused_chats:
-            return False
-
-        current_time = time.time()
-        pause_until = self.paused_chats[chat_id]
-
-        if current_time >= pause_until:
-            # 暂停时间已过，移除记录
-            del self.paused_chats[chat_id]
-            return False
-
-        return True
-
-    def get_remaining_pause_time(self, chat_id: str) -> int:
-        """获取指定chat_id剩余暂停时间（秒）"""
-        if chat_id not in self.paused_chats:
-            return 0
-
-        current_time = time.time()
-        pause_until = self.paused_chats[chat_id]
-        remaining = max(0, int(pause_until - current_time))
-
-        return remaining
-
-    def cleanup_expired_pauses(self):
-        """清理已过期的暂停记录"""
-        current_time = time.time()
-        expired_chats = [chat_id for chat_id, pause_until in self.paused_chats.items()
-                        if current_time >= pause_until]
-
-        for chat_id in expired_chats:
-            del self.paused_chats[chat_id]
-
-
-# 全局暂停管理器实例
-pause_manager = AutoReplyPauseManager()
+# 自动回复暂停管理器已抽到 utils/reply_pause.py：
+# 1. 键包含 cookie_id，修掉「账号 A 手动回复把账号 B 同一买家静音」的跨账号误伤；
+# 2. 新增按 账号+买家+商品 的 AI 专用暂停（只停 AI，关键词/默认回复仍生效）。
+# 这里保留同名符号，避免其他模块（含历史脚本）import 失败。
+from utils.reply_pause import AutoReplyPauseManager, pause_manager  # noqa: E402
 
 def log_captcha_event(cookie_id: str, event_type: str, success: bool = None, details: str = ""):
     """
@@ -863,7 +801,7 @@ class XianyuLive:
         # 通知防重复机制
         self.last_notification_time = {}  # 记录每种通知类型的最后发送时间
         self.notification_cooldown = 300  # 5分钟内不重复发送相同类型的通知
-        self.token_refresh_notification_cooldown = 18000  # Token刷新异常通知冷却时间：3小时
+        self.token_refresh_notification_cooldown = 10800  # Token刷新异常通知冷却时间：3小时（10800秒，与上游同语义值对齐；原值18000为5小时，与注释不符）
         self.notification_lock = asyncio.Lock()  # 通知防重复机制的异步锁
 
         # 自动发货防重复机制
@@ -884,7 +822,7 @@ class XianyuLive:
 
         # Cookie刷新定时任务
         self.cookie_refresh_task = None
-        self.cookie_refresh_interval = 1200  # 1小时 = 3600秒
+        self.cookie_refresh_interval = 1200  # Cookie刷新间隔：20分钟（1200秒）。注意：scheduled_tasks 表中 cookie_refresh 的 interval_seconds 才是实际生效值，此值仅为无配置时的回退默认
         self.last_cookie_refresh_time = 0
         self.cookie_refresh_lock = asyncio.Lock()  # 使用Lock防止重复执行Cookie刷新
         self.cookie_refresh_enabled = True  # 是否启用Cookie刷新功能
@@ -1018,6 +956,10 @@ class XianyuLive:
     def mark_delivery_sent(self, order_id: str):
         """标记订单已发货"""
         self.delivery_sent_orders.add(order_id)
+        # 记录发货时间，使 can_auto_delivery 的 10 分钟冷却真正生效
+        # （历史代码只读不写 last_delivery_time，冷却判断一直是空转）
+        if order_id:
+            self.last_delivery_time[order_id] = time.time()
         logger.info(f"【{self.cookie_id}】订单 {order_id} 已标记为发货")
         
         # 更新订单状态为已发货
@@ -3995,15 +3937,97 @@ class XianyuLive:
                 f"已失败{failures}/{max_failures}次"
             )
 
+    def _pause_after_manual_message(self, chat_id: str, item_id: str) -> None:
+        """卖家手动发出消息后的暂停策略。
+
+        两种口径：
+        - 默认（账号未开启 manual_reply_ai_pause_enabled）：沿用旧行为，暂停整个会话的
+          自动回复（关键词、默认回复、AI 都停）；
+        - 开启后：只暂停该 账号 + 买家 + 商品 的 AI 生成，关键词与默认回复继续生效。
+          没有买家上下文（如卖家主动发起会话）时退化为整会话暂停，避免 AI 抢答。
+        """
+        try:
+            from db_manager import db_manager
+            settings = db_manager.get_ai_reply_settings(self.cookie_id)
+        except Exception as e:
+            logger.warning(f"【{self.cookie_id}】读取AI暂停设置失败，沿用整会话暂停: {self._safe_str(e)}")
+            settings = {}
+
+        if not settings.get('manual_reply_ai_pause_enabled'):
+            pause_manager.pause_chat(chat_id, self.cookie_id)
+            return
+
+        try:
+            minutes = int(settings.get('manual_reply_ai_pause_minutes') or 10)
+        except (TypeError, ValueError):
+            minutes = 10
+
+        paused = pause_manager.pause_ai_for_manual_message(chat_id, self.cookie_id, item_id, minutes)
+        if not paused:
+            logger.info(
+                f"【{self.cookie_id}】人工回复：未找到买家上下文，退化为整会话暂停自动回复"
+            )
+            pause_manager.pause_chat(chat_id, self.cookie_id)
+            return
+
+        buyer_id, paused_item_id = paused
+        logger.info(
+            f"【{self.cookie_id}】人工回复后仅暂停AI：buyer={buyer_id}, item={paused_item_id or '-'}，"
+            f"{minutes}分钟，关键词与默认回复仍生效"
+        )
+
     async def get_ai_reply(self, send_user_name: str, send_user_id: str, send_message: str, item_id: str, chat_id: str, image_urls: list = None):
         """获取AI回复"""
         try:
             from ai_reply_engine import ai_reply_engine
 
+            # 一次读取AI设置：既用于启用判断，也用于「人工接管后只停AI」的开关
+            try:
+                from db_manager import db_manager as _settings_db
+                ai_settings = _settings_db.get_ai_reply_settings(self.cookie_id)
+            except Exception as settings_err:
+                logger.warning(
+                    f"【{self.cookie_id}】读取AI设置失败，回退到引擎判断: {self._safe_str(settings_err)}"
+                )
+                ai_settings = None
+
             # 检查是否启用AI回复
-            if not ai_reply_engine.is_ai_enabled(self.cookie_id):
+            ai_enabled = (
+                bool(ai_settings.get('ai_enabled'))
+                if ai_settings is not None
+                else ai_reply_engine.is_ai_enabled(self.cookie_id)
+            )
+            if not ai_enabled:
                 logger.warning(f"账号 {self.cookie_id} 未启用AI回复")
                 return None
+
+            # B7：已下单用户禁止 AI 回复（账号开关，默认关闭）。
+            # 命中后返回 None，让上游落到默认回复，售后场景仍有人工兜底话术。
+            if ai_settings is not None and ai_settings.get('ai_reply_block_ordered_users'):
+                try:
+                    from utils.ordered_user_guard import should_skip_ai_for_ordered_user
+                    if should_skip_ai_for_ordered_user(ai_settings, self.cookie_id, send_user_id):
+                        logger.info(
+                            f"【{self.cookie_id}】买家 {send_user_id} 已下单，"
+                            f"按账号设置跳过AI回复，改用默认回复"
+                        )
+                        return None
+                except Exception as order_err:
+                    logger.warning(
+                        f"【{self.cookie_id}】已下单用户判断失败，继续走AI: {self._safe_str(order_err)}"
+                    )
+
+            # 人工接管后仅暂停 AI（按 账号+买家+商品 精确维度）；关键词与默认回复不受影响
+            if ai_settings is not None and ai_settings.get('manual_reply_ai_pause_enabled'):
+                remaining = pause_manager.get_remaining_ai_pause_time(
+                    self.cookie_id, send_user_id, item_id or ''
+                )
+                if remaining > 0:
+                    logger.info(
+                        f"【{self.cookie_id}】买家 {send_user_id} 商品 {item_id} 处于人工回复AI暂停期，"
+                        f"剩余 {remaining} 秒，跳过AI回复（关键词/默认回复仍生效）"
+                    )
+                    return None
 
             # 从数据库获取商品信息
             from db_manager import db_manager
@@ -4092,6 +4116,8 @@ class XianyuLive:
             from db_manager import db_manager
             import aiohttp
             import hashlib
+            from utils.notification_types import notification_type_enabled
+            from utils.notification_template import render_notification_template
 
             # 过滤系统默认消息，不发送通知
             system_messages = [
@@ -4119,9 +4145,6 @@ class XianyuLive:
                         logger.warning(f"📱 通知在冷却期内（剩余 {remaining_seconds} 秒），跳过重复发送 - 账号: {self.cookie_id}, 买家: {send_user_name}, 消息: {send_message[:30]}...")
                         return
                 
-                # 更新通知发送时间
-                self.last_notification_time[notification_hash] = current_time
-                
                 # 清理过期的通知记录（超过1小时的记录）
                 expired_keys = [
                     key for key, timestamp in self.last_notification_time.items()
@@ -4141,7 +4164,7 @@ class XianyuLive:
 
             logger.info(f"📱 找到 {len(notifications)} 个通知渠道配置")
 
-            # 构建通知消息
+            # 构建通知消息（系统默认正文；渠道配置了模板时在发送时逐渠道渲染）
             notification_msg = f"🚨 接收消息通知\n\n" \
                              f"账号: {self.cookie_id}\n" \
                              f"买家: {send_user_name} (ID: {send_user_id})\n" \
@@ -4150,12 +4173,28 @@ class XianyuLive:
                              f"消息内容: {send_message}\n" \
                              f"时间: {time.strftime('%Y-%m-%d %H:%M:%S')}\n\n"
 
+            # 模板变量上下文（与上方正文字段一致）
+            chat_context = {
+                'account': self.cookie_id,
+                'buyer_nick': send_user_name,
+                'buyer_id': send_user_id,
+                'message': send_message,
+                'item_id': item_id or '未知',
+                'chat_id': chat_id or '未知',
+                'time': time.strftime('%Y-%m-%d %H:%M:%S'),
+            }
+
             # 发送通知到各个渠道
             for i, notification in enumerate(notifications, 1):
                 logger.info(f"📱 处理第 {i} 个通知渠道: {notification.get('channel_name', 'Unknown')}")
 
                 if not notification.get('enabled', True):
                     logger.warning(f"📱 通知渠道 {notification.get('channel_name')} 已禁用，跳过")
+                    continue
+
+                # 按事件类型订阅过滤（D1）：未订阅聊天消息的渠道不发送
+                if not notification_type_enabled(notification.get('notify_types'), 'chat'):
+                    logger.info(f"📱 渠道 {notification.get('channel_name')} 未订阅聊天消息通知，跳过")
                     continue
 
                 channel_type = notification.get('channel_type')
@@ -4168,28 +4207,31 @@ class XianyuLive:
                     config_data = self._parse_notification_config(channel_config)
                     logger.info(f"📱 解析后的配置数据: {config_data}")
 
+                    # 渠道级可编辑模板渲染（D2）：无模板时回退默认正文
+                    channel_message = render_notification_template(config_data, 'chat', chat_context, notification_msg)
+
                     match channel_type:
                         case 'ding_talk' | 'dingtalk':
                             logger.info(f"📱 开始发送钉钉通知...")
-                            await self._send_dingtalk_notification(config_data, notification_msg)
+                            await self._send_dingtalk_notification(config_data, channel_message)
                         case 'feishu' | 'lark':
                             logger.info(f"📱 开始发送飞书通知...")
-                            await self._send_feishu_notification(config_data, notification_msg)
+                            await self._send_feishu_notification(config_data, channel_message)
                         case 'bark':
                             logger.info(f"📱 开始发送Bark通知...")
-                            await self._send_bark_notification(config_data, notification_msg)
+                            await self._send_bark_notification(config_data, channel_message)
                         case 'email':
                             logger.info(f"📱 开始发送邮件通知...")
-                            await self._send_email_notification(config_data, notification_msg)
+                            await self._send_email_notification(config_data, channel_message)
                         case 'webhook':
                             logger.info(f"📱 开始发送Webhook通知...")
-                            await self._send_webhook_notification(config_data, notification_msg)
+                            await self._send_webhook_notification(config_data, channel_message)
                         case 'wechat':
                             logger.info(f"📱 开始发送微信通知...")
-                            await self._send_wechat_notification(config_data, notification_msg)
+                            await self._send_wechat_notification(config_data, channel_message)
                         case 'telegram':
                             logger.info(f"📱 开始发送Telegram通知...")
-                            await self._send_telegram_notification(config_data, notification_msg)
+                            await self._send_telegram_notification(config_data, channel_message)
                         case _:
                             logger.warning(f"📱 不支持的通知渠道类型: {channel_type}")
 
@@ -4197,6 +4239,10 @@ class XianyuLive:
                     logger.error(f"📱 发送通知失败 ({notification.get('channel_name', 'Unknown')}): {self._safe_str(notify_error)}")
                     import traceback
                     logger.error(f"📱 详细错误信息: {traceback.format_exc()}")
+
+            # 全部渠道尝试完毕后才记录冷却时间戳（与Token刷新通知路径语义一致）：
+            # 此前在发送前就写入，发送失败也会占用冷却位，导致失败后5分钟内不再重试
+            self.last_notification_time[notification_hash] = time.time()
 
         except Exception as e:
             logger.error(f"📱 处理消息通知失败: {self._safe_str(e)}")
@@ -4768,6 +4814,9 @@ class XianyuLive:
                 logger.warning(f"检测到正常的令牌过期，跳过通知: {error_message}")
                 return
 
+            from utils.notification_types import notification_type_enabled
+            from utils.notification_template import render_notification_template
+
             # 检查是否在冷却期内
             current_time = time.time()
             last_time = self.last_notification_time.get(notification_type, 0)
@@ -4827,10 +4876,25 @@ class XianyuLive:
 
             logger.info(f"准备发送Token刷新异常通知: {self.cookie_id}")
 
+            # 模板变量上下文（account 事件）
+            account_context = {
+                'account': self.cookie_id,
+                'title': 'Token刷新异常',
+                'detail': error_message,
+                'chat_id': chat_id or '未知',
+                'verification_url': verification_url or '未知',
+                'time': time.strftime('%Y-%m-%d %H:%M:%S'),
+            }
+
             # 发送通知到各个渠道
             notification_sent = False
             for notification in notifications:
                 if not notification.get('enabled', True):
+                    continue
+
+                # 按事件类型订阅过滤（D1）：未订阅账号异常的渠道不发送
+                if not notification_type_enabled(notification.get('notify_types'), 'account'):
+                    logger.info(f"渠道 {notification.get('channel_name')} 未订阅账号异常通知，跳过")
                     continue
 
                 channel_type = notification.get('channel_type')
@@ -4839,29 +4903,31 @@ class XianyuLive:
                 try:
                     # 解析配置数据
                     config_data = self._parse_notification_config(channel_config)
+                    # 渠道级可编辑模板渲染（D2）：无模板时回退默认正文
+                    channel_message = render_notification_template(config_data, 'account', account_context, notification_msg)
 
                     match channel_type:
                         case 'ding_talk' | 'dingtalk':
-                            await self._send_dingtalk_notification(config_data, notification_msg)
+                            await self._send_dingtalk_notification(config_data, channel_message)
                             notification_sent = True
                         case 'feishu' | 'lark':
-                            await self._send_feishu_notification(config_data, notification_msg)
+                            await self._send_feishu_notification(config_data, channel_message)
                             notification_sent = True
                         case 'bark':
-                            await self._send_bark_notification(config_data, notification_msg)
+                            await self._send_bark_notification(config_data, channel_message)
                             notification_sent = True
                         case 'email':
                             # 邮件支持附件
-                            await self._send_email_notification(config_data, notification_msg, attachment_path)
+                            await self._send_email_notification(config_data, channel_message, attachment_path)
                             notification_sent = True
                         case 'webhook':
-                            await self._send_webhook_notification(config_data, notification_msg)
+                            await self._send_webhook_notification(config_data, channel_message)
                             notification_sent = True
                         case 'wechat':
-                            await self._send_wechat_notification(config_data, notification_msg)
+                            await self._send_wechat_notification(config_data, channel_message)
                             notification_sent = True
                         case 'telegram':
-                            await self._send_telegram_notification(config_data, notification_msg)
+                            await self._send_telegram_notification(config_data, channel_message)
                             notification_sent = True
                         case _:
                             logger.warning(f"不支持的通知渠道类型: {channel_type}")
@@ -4963,6 +5029,8 @@ class XianyuLive:
         """发送自动发货失败通知"""
         try:
             from db_manager import db_manager
+            from utils.notification_types import notification_type_enabled
+            from utils.notification_template import render_notification_template
 
             # 获取当前账号的通知配置
             notifications = db_manager.get_account_notifications(self.cookie_id)
@@ -4981,43 +5049,63 @@ class XianyuLive:
                                  f"时间: {time.strftime('%Y-%m-%d %H:%M:%S')}\n\n" \
                                  f"请及时处理！"
 
+            # 模板变量上下文（delivery 事件）
+            delivery_context = {
+                'account': self.cookie_id,
+                'buyer_nick': send_user_name,
+                'buyer_id': send_user_id,
+                'item_id': item_id,
+                'chat_id': chat_id or '未知',
+                'result': error_message,
+                'time': time.strftime('%Y-%m-%d %H:%M:%S'),
+            }
+
             # 发送通知到所有已启用的通知渠道
             for notification in notifications:
-                if notification.get('enabled', False):
-                    channel_type = notification.get('channel_type', 'qq')
-                    channel_config = notification.get('channel_config', '')
+                if not notification.get('enabled', False):
+                    continue
 
-                    try:
-                        # 解析配置数据
-                        config_data = self._parse_notification_config(channel_config)
+                # 按事件类型订阅过滤（D1）：未订阅自动发货的渠道不发送
+                if not notification_type_enabled(notification.get('notify_types'), 'delivery'):
+                    logger.info(f"渠道 {notification.get('channel_name')} 未订阅自动发货通知，跳过")
+                    continue
 
-                        match channel_type:
-                            case 'ding_talk' | 'dingtalk':
-                                await self._send_dingtalk_notification(config_data, notification_message)
-                                logger.info(f"已发送自动发货通知到钉钉")
-                            case 'email':
-                                await self._send_email_notification(config_data, notification_message)
-                                logger.info(f"已发送自动发货通知到邮箱")
-                            case 'webhook':
-                                await self._send_webhook_notification(config_data, notification_message)
-                                logger.info(f"已发送自动发货通知到Webhook")
-                            case 'wechat':
-                                await self._send_wechat_notification(config_data, notification_message)
-                                logger.info(f"已发送自动发货通知到微信")
-                            case 'telegram':
-                                await self._send_telegram_notification(config_data, notification_message)
-                                logger.info(f"已发送自动发货通知到Telegram")
-                            case 'bark':
-                                await self._send_bark_notification(config_data, notification_message)
-                                logger.info(f"已发送自动发货通知到Bark")
-                            case 'feishu' | 'lark':
-                                await self._send_feishu_notification(config_data, notification_message)
-                                logger.info(f"已发送自动发货通知到飞书")
-                            case _:
-                                logger.warning(f"不支持的通知渠道类型: {channel_type}")
+                channel_type = notification.get('channel_type', 'qq')
+                channel_config = notification.get('channel_config', '')
 
-                    except Exception as notify_error:
-                        logger.error(f"发送自动发货通知失败: {self._safe_str(notify_error)}")
+                try:
+                    # 解析配置数据
+                    config_data = self._parse_notification_config(channel_config)
+                    # 渠道级可编辑模板渲染（D2）：无模板时回退默认正文
+                    channel_message = render_notification_template(config_data, 'delivery', delivery_context, notification_message)
+
+                    match channel_type:
+                        case 'ding_talk' | 'dingtalk':
+                            await self._send_dingtalk_notification(config_data, channel_message)
+                            logger.info(f"已发送自动发货通知到钉钉")
+                        case 'email':
+                            await self._send_email_notification(config_data, channel_message)
+                            logger.info(f"已发送自动发货通知到邮箱")
+                        case 'webhook':
+                            await self._send_webhook_notification(config_data, channel_message)
+                            logger.info(f"已发送自动发货通知到Webhook")
+                        case 'wechat':
+                            await self._send_wechat_notification(config_data, channel_message)
+                            logger.info(f"已发送自动发货通知到微信")
+                        case 'telegram':
+                            await self._send_telegram_notification(config_data, channel_message)
+                            logger.info(f"已发送自动发货通知到Telegram")
+                        case 'bark':
+                            await self._send_bark_notification(config_data, channel_message)
+                            logger.info(f"已发送自动发货通知到Bark")
+                        case 'feishu' | 'lark':
+                            await self._send_feishu_notification(config_data, channel_message)
+                            logger.info(f"已发送自动发货通知到飞书")
+                        case _:
+                            logger.warning(f"不支持的通知渠道类型: {channel_type}")
+
+                except Exception as notify_error:
+                    logger.error(f"发送自动发货通知失败: {self._safe_str(notify_error)}")
 
         except Exception as e:
             logger.error(f"发送自动发货通知异常: {self._safe_str(e)}")
@@ -5786,24 +5874,24 @@ class XianyuLive:
             if method == 'POST' and params:
                 logger.warning(f"POST请求参数: {json.dumps(params, ensure_ascii=False)}")
 
-            # 确保session存在
-            if not self.session:
-                await self.create_session()
-
             # 发起HTTP请求
             timeout_obj = aiohttp.ClientTimeout(total=timeout)
 
-            if method == 'GET':
-                async with self.session.get(url, headers=headers, params=params, timeout=timeout_obj) as response:
-                    status_code = response.status
-                    response_text = await response.text()
-            elif method == 'POST':
-                async with self.session.post(url, headers=headers, json=params, timeout=timeout_obj) as response:
-                    status_code = response.status
-                    response_text = await response.text()
-            else:
-                logger.error(f"不支持的HTTP方法: {method}")
-                return None
+            # 安全修复（对齐上游 6be727a）：用户配置的第三方卡券 API 必须用独立的纯净
+            # ClientSession 请求。self.session 的默认头携带卖家完整 Cookie，复用会把
+            # 闲鱼会话 Cookie 泄露给任意外部 URL（实测所有 headers 组合下均会外发）。
+            async with aiohttp.ClientSession() as http_session:
+                if method == 'GET':
+                    async with http_session.get(url, headers=headers, params=params, timeout=timeout_obj) as response:
+                        status_code = response.status
+                        response_text = await response.text()
+                elif method == 'POST':
+                    async with http_session.post(url, headers=headers, json=params, timeout=timeout_obj) as response:
+                        status_code = response.status
+                        response_text = await response.text()
+                else:
+                    logger.error(f"不支持的HTTP方法: {method}")
+                    return None
 
             if status_code == 200:
                 # 尝试解析JSON响应，如果失败则使用原始文本
@@ -6090,6 +6178,18 @@ class XianyuLive:
         await ws.send(json.dumps(msg))
 
     async def send_msg(self, ws, cid, toid, text):
+        # B8：绝不向闲鱼官方机器人/系统通知发送消息（发送前兜底拦截）
+        try:
+            from utils.message_guards import is_blocked_sender
+            if is_blocked_sender(toid, cid):
+                logger.warning(
+                    f"【{self.cookie_id}】拒绝向闲鱼官方机器人/系统通知发送消息: "
+                    f"toid={toid}, cid={cid}"
+                )
+                return
+        except Exception as guard_err:
+            logger.debug(f"发送前官方账号判断异常（不影响正常发送）: {self._safe_str(guard_err)}")
+
         text = {
             "contentType": 1,
             "text": {
@@ -8045,9 +8145,6 @@ class XianyuLive:
     async def get_api_reply(self, msg_time, user_url, send_user_id, send_user_name, item_id, send_message, chat_id):
         """调用API获取回复消息"""
         try:
-            if not self.session:
-                await self.create_session()
-
             api_config = AUTO_REPLY.get('api', {})
             timeout = aiohttp.ClientTimeout(total=api_config.get('timeout', 10))
 
@@ -8062,12 +8159,15 @@ class XianyuLive:
                 "chat_id": chat_id
             }
 
-            async with self.session.post(
-                api_config.get('url', 'http://localhost:8080/xianyu/reply'),
-                json=payload,
-                timeout=timeout
-            ) as response:
-                result = await response.json()
+            # 安全修复（对齐上游 6be727a）：外部回复 API 用独立的纯净 ClientSession。
+            # self.session 默认头携带卖家完整 Cookie，复用会泄露给任意外部 URL。
+            async with aiohttp.ClientSession() as http_session:
+                async with http_session.post(
+                    api_config.get('url', 'http://localhost:8080/xianyu/reply'),
+                    json=payload,
+                    timeout=timeout
+                ) as response:
+                    result = await response.json()
 
                 # 将code转换为字符串进行比较，或者直接用数字比较
                 if str(result.get('code')) == '200' or result.get('code') == 200:
@@ -8335,8 +8435,8 @@ class XianyuLive:
                 return
 
             # 检查该chat_id是否处于暂停状态
-            if pause_manager.is_chat_paused(chat_id):
-                remaining_time = pause_manager.get_remaining_pause_time(chat_id)
+            if pause_manager.is_chat_paused(chat_id, self.cookie_id):
+                remaining_time = pause_manager.get_remaining_pause_time(chat_id, self.cookie_id)
                 remaining_minutes = remaining_time // 60
                 remaining_seconds = remaining_time % 60
                 logger.info(f"[{msg_time}] 【{self.cookie_id}】【系统】chat_id {chat_id} 自动回复已暂停，剩余时间: {remaining_minutes}分{remaining_seconds}秒")
@@ -8627,6 +8727,17 @@ class XianyuLive:
                 logger.error(f"消息格式错误，期望字典但得到: {type(message)}")
                 logger.warning(f"消息内容: {message}")
                 return
+
+            # B8：官方机器人 / 系统通知不是买家，任何自动回复都没有意义，直接丢弃
+            try:
+                from utils.message_guards import message_targets_blocked_account
+                if message_targets_blocked_account(message):
+                    logger.info(
+                        f"【{self.cookie_id}】消息来自闲鱼官方机器人/系统通知，跳过处理"
+                    )
+                    return
+            except Exception as guard_err:
+                logger.debug(f"官方账号消息判断异常（不影响正常流程）: {self._safe_str(guard_err)}")
 
             # 【消息接收标识】记录收到消息的时间，用于控制Cookie刷新
             self.last_message_received_time = time.time()
@@ -8931,12 +9042,17 @@ class XianyuLive:
             if send_user_id == self.myid:
                 logger.info(f"[{msg_time}] 【手动发出】 商品({item_id}): {send_message}")
 
-                # 暂停该chat_id的自动回复10分钟
-                pause_manager.pause_chat(chat_id, self.cookie_id)
+                # 人工接管：默认整会话暂停；开启「人工回复只停AI」时只停该买家该商品的 AI 回复
+                self._pause_after_manual_message(chat_id, item_id)
 
                 return
             else:
                 logger.info(f"[{msg_time}] 【收到】用户: {send_user_name} (ID: {send_user_id}), 商品({item_id}): {send_message}")
+
+                # 记录买家上下文：卖家之后手动回复时消息里只有卖家自己的 ID，
+                # 需要靠这里记下的 (买家, 商品) 才能精确暂停该会话的 AI 回复。
+                if item_id and not str(item_id).startswith('auto_'):
+                    pause_manager.remember_buyer_context(chat_id, self.cookie_id, send_user_id, item_id)
 
                 # 🔔 立即发送消息通知（独立于自动回复功能）
                 # 检查是否为群组消息，如果是群组消息则跳过通知

@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef } from 'react'
-import { Settings as SettingsIcon, Save, Bot, Mail, RefreshCw, Key, Download, Upload, Archive, Eye, EyeOff, Copy } from 'lucide-react'
+import { Settings as SettingsIcon, Save, Bot, Mail, RefreshCw, Key, Download, Upload, Archive, Eye, EyeOff, Copy, ShieldCheck } from 'lucide-react'
 import { getSystemSettings, updateSystemSettings, testAIConnection, testVisionAIConnection, testEmailSend, changePassword, downloadDatabaseBackup, uploadDatabaseBackup, reloadSystemCache, exportUserBackup, importUserBackup } from '@/api/settings'
 import { getAccounts } from '@/api/accounts'
 import { useUIStore } from '@/store/uiStore'
@@ -377,6 +377,46 @@ export function Settings() {
                   value={settings?.['captcha.slider_mode']}
                   onSaved={(mode) => setSettings((current) => current ? { ...current, 'captcha.slider_mode': mode } : current)}
                 />
+            </div>
+
+            {/* 登录安全 */}
+            <div className="vben-card">
+              <div className="vben-card-header">
+                <h2 className="vben-card-title">
+                  <ShieldCheck className="w-4 h-4" />
+                  登录安全
+                </h2>
+              </div>
+              <div className="vben-card-body space-y-4">
+                <div className="input-group">
+                  <label className="input-label">IP 黑名单</label>
+                  <textarea
+                    value={String(settings?.auth_denied_ips ?? '')}
+                    onChange={(e) => setSettings(s => s ? { ...s, auth_denied_ips: e.target.value } : null)}
+                    placeholder="例如：1.2.3.4, 5.6.7.8（留空表示不限制）"
+                    className="input-ios min-h-[80px]"
+                  />
+                  <p className="text-xs text-slate-400 mt-1">
+                    命中黑名单的 IP 无法登录、注册或获取验证码；保存后最多 60 秒生效
+                  </p>
+                </div>
+                <div className="flex items-center justify-between py-3 border-t border-slate-100 dark:border-slate-700">
+                  <div>
+                    <p className="font-medium text-slate-900 dark:text-slate-100">信任 X-Forwarded-For</p>
+                    <p className="text-sm text-slate-500 dark:text-slate-400">
+                      仅在反向代理（Nginx 等）后部署时开启，否则会被伪造请求头绕过限流
+                    </p>
+                  </div>
+                  <label className="switch-ios">
+                    <input
+                      type="checkbox"
+                      checked={String(settings?.auth_trust_forwarded ?? 'false') === 'true'}
+                      onChange={(e) => setSettings(s => s ? { ...s, auth_trust_forwarded: e.target.checked } : null)}
+                    />
+                    <span className="switch-slider"></span>
+                  </label>
+                </div>
+              </div>
             </div>
 
             {/* AI Settings */}

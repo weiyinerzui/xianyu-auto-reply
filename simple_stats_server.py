@@ -13,10 +13,23 @@ from datetime import datetime
 import uvicorn
 from pathlib import Path
 
+from utils.sqlite_tuning import configure as _configure_sqlite
+
 app = FastAPI(title="闲鱼自动回复系统用户统计", version="1.0.0")
 
 # 数据库文件路径
 DB_PATH = Path(__file__).parent / "data" / "user_stats.db"
+
+
+def _connect() -> sqlite3.Connection:
+    """建立统计库连接（与主库一致地开启 WAL/busy_timeout）。
+
+    统计服务是独立进程，与主进程共用 data/ 目录下的文件系统；不加固时
+    偶发写入会抛 database is locked。
+    """
+    conn = sqlite3.connect(DB_PATH)
+    _configure_sqlite(conn, "stats")
+    return conn
 
 
 class UserStats(BaseModel):
@@ -29,7 +42,7 @@ class UserStats(BaseModel):
 
 def init_database():
     """初始化数据库"""
-    conn = sqlite3.connect(DB_PATH)
+    conn = _connect()
     cursor = conn.cursor()
     
     # 创建用户统计表
@@ -55,7 +68,7 @@ def init_database():
 
 def save_user_stats(data: UserStats):
     """保存用户统计数据"""
-    conn = sqlite3.connect(DB_PATH)
+    conn = _connect()
     cursor = conn.cursor()
     
     try:
@@ -114,7 +127,7 @@ async def receive_user_stats(data: UserStats):
 @app.get('/stats')
 async def get_user_stats():
     """获取用户统计摘要"""
-    conn = sqlite3.connect(DB_PATH)
+    conn = _connect()
     cursor = conn.cursor()
     
     try:
@@ -174,7 +187,7 @@ async def get_user_stats():
 @app.get('/stats/recent')
 async def get_recent_users():
     """获取最近活跃的用户（匿名）"""
-    conn = sqlite3.connect(DB_PATH)
+    conn = _connect()
     cursor = conn.cursor()
     
     try:

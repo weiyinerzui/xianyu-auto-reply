@@ -189,7 +189,7 @@ export function ScheduledTasks() {
                 </label>
 
                 {/* 手动触发 — 仅全局任务可触发 */}
-                {(['db_backup', 'delivery_timeout'] as const).includes(task.task_code as 'db_backup' | 'delivery_timeout') ? (
+                {(['db_backup', 'delivery_timeout', 'redelivery'] as const).includes(task.task_code as 'db_backup' | 'delivery_timeout' | 'redelivery') ? (
                   <button
                     onClick={() => void handleTrigger(task)}
                     disabled={triggering === task.task_code}
