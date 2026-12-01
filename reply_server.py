@@ -3188,7 +3188,7 @@ async def trigger_scheduled_task(task_code: str, _: None = Depends(require_auth)
     """手动触发定时任务"""
     try:
         from utils.scheduler.global_runner import global_task_runner
-        if task_code in ('db_backup', 'delivery_timeout'):
+        if task_code in ('db_backup', 'delivery_timeout', 'redelivery'):
             result = await global_task_runner.trigger_task(task_code)
             return {'success': True, 'message': result}
         return {'success': False, 'message': f'任务 {task_code} 为实例级任务，无法手动触发'}

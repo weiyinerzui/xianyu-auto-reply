@@ -956,6 +956,10 @@ class XianyuLive:
     def mark_delivery_sent(self, order_id: str):
         """标记订单已发货"""
         self.delivery_sent_orders.add(order_id)
+        # 记录发货时间，使 can_auto_delivery 的 10 分钟冷却真正生效
+        # （历史代码只读不写 last_delivery_time，冷却判断一直是空转）
+        if order_id:
+            self.last_delivery_time[order_id] = time.time()
         logger.info(f"【{self.cookie_id}】订单 {order_id} 已标记为发货")
         
         # 更新订单状态为已发货
