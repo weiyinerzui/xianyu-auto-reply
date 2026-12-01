@@ -191,7 +191,7 @@ ALLOWED_TABLES = frozenset([
     'message_filters', 'quick_phrases', 'auto_reply_message_logs',
     'ai_call_logs', 'llm_capability_cache', 'sales_stage_events',
     'item_replay', 'old_notification_channels', 'legacy_delivery_rules',
-    'old_keywords', 'backup_cookies'
+    'old_keywords', 'backup_cookies', 'login_logs'
 ])
 
 # 已付款订单状态（含退款中：退款中也属于已付款后的售后阶段）
@@ -871,6 +871,26 @@ class DBManager:
             )
             ''')
 
+            # 创建登录审计日志表（C5）：只记录账号/邮箱/IP/UA/方式/结果，
+            # 绝不写入密码或验证码明文
+            cursor.execute('''
+            CREATE TABLE IF NOT EXISTS login_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                username TEXT,
+                email TEXT,
+                client_ip TEXT,
+                user_agent TEXT,
+                login_type TEXT NOT NULL DEFAULT 'password',
+                success INTEGER NOT NULL DEFAULT 0,
+                reason TEXT,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            ''')
+            cursor.execute('''
+            CREATE INDEX IF NOT EXISTS idx_login_logs_created_at
+            ON login_logs(created_at DESC)
+            ''')
+
             # 创建Token缓存表
             cursor.execute('''
             CREATE TABLE IF NOT EXISTS xy_token_cache (
@@ -898,7 +918,9 @@ class DBManager:
             ('smtp_from', '', '发件人显示名（留空则使用用户名）'),
             ('smtp_use_tls', 'true', '是否启用TLS'),
             ('smtp_use_ssl', 'false', '是否启用SSL'),
-            ('captcha.slider_mode', 'browser', '滑块滑动方式: browser=浏览器自动滑动, real_mouse=真实鼠标滑动')
+            ('captcha.slider_mode', 'browser', '滑块滑动方式: browser=浏览器自动滑动, real_mouse=真实鼠标滑动'),
+            ('auth_denied_ips', '', '登录/注册/发码入口的 IP 黑名单（逗号分隔，留空表示不限制）'),
+            ('auth_trust_forwarded', 'false', '是否信任 X-Forwarded-For 作为客户端 IP（仅反代部署时开启）')
             ''')
 
             # 插入默认定时任务配置
@@ -8300,6 +8322,109 @@ class DBManager:
                 return cursor.fetchone()[0]
         except Exception as e:
             logger.error(f"获取风控日志数量失败: {e}")
+            return 0
+
+    def add_login_log(self, username: str = None, email: str = None,
+                      client_ip: str = None, user_agent: str = None,
+                      login_type: str = 'password', success: bool = False,
+                      reason: str = None) -> bool:
+        """写入登录/注册审计日志（C5）。
+
+        ⚠️ 调用方只允许传账号标识与结果，**不得传密码或验证码明文**。
+        所有字段统一截断，避免异常长输入撑爆表。
+        """
+        def _clean(value, max_len):
+            if value is None:
+                return None
+            text = str(value).strip()
+            return text[:max_len] if text else None
+
+        try:
+            with self.lock:
+                cursor = self.conn.cursor()
+                cursor.execute('''
+                    INSERT INTO login_logs
+                    (username, email, client_ip, user_agent, login_type, success, reason)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                ''', (
+                    _clean(username, 64),
+                    _clean(email, 254),
+                    _clean(client_ip, 64),
+                    _clean(user_agent, 300),
+                    _clean(login_type, 32) or 'unknown',
+                    1 if success else 0,
+                    _clean(reason, 200),
+                ))
+                self.conn.commit()
+                return True
+        except Exception as e:
+            logger.error(f"写入登录日志失败: {e}")
+            return False
+
+    def get_login_logs(self, limit: int = 100, offset: int = 0,
+                       success: bool = None, login_type: str = None,
+                       client_ip: str = None) -> List[Dict]:
+        """查询登录审计日志（管理员只读），按时间倒序。"""
+        limit = max(1, min(int(limit), 500))
+        offset = max(0, int(offset))
+        conditions = []
+        params: List = []
+        if success is not None:
+            conditions.append("success = ?")
+            params.append(1 if success else 0)
+        if login_type:
+            conditions.append("login_type = ?")
+            params.append(str(login_type))
+        if client_ip:
+            conditions.append("client_ip = ?")
+            params.append(str(client_ip))
+        where = f"WHERE {' AND '.join(conditions)}" if conditions else ""
+
+        try:
+            with self.lock:
+                cursor = self.conn.cursor()
+                cursor.execute(f'''
+                    SELECT id, username, email, client_ip, user_agent,
+                           login_type, success, reason, created_at
+                    FROM login_logs
+                    {where}
+                    ORDER BY id DESC
+                    LIMIT ? OFFSET ?
+                ''', (*params, limit, offset))
+                columns = [description[0] for description in cursor.description]
+                logs = []
+                for row in cursor.fetchall():
+                    item = dict(zip(columns, row))
+                    item['success'] = bool(item.get('success'))
+                    logs.append(item)
+                return logs
+        except Exception as e:
+            logger.error(f"查询登录日志失败: {e}")
+            return []
+
+    def get_login_logs_count(self, success: bool = None,
+                             login_type: str = None,
+                             client_ip: str = None) -> int:
+        """登录审计日志总数（分页用）。"""
+        conditions = []
+        params: List = []
+        if success is not None:
+            conditions.append("success = ?")
+            params.append(1 if success else 0)
+        if login_type:
+            conditions.append("login_type = ?")
+            params.append(str(login_type))
+        if client_ip:
+            conditions.append("client_ip = ?")
+            params.append(str(client_ip))
+        where = f"WHERE {' AND '.join(conditions)}" if conditions else ""
+        try:
+            with self.lock:
+                cursor = self.conn.cursor()
+                cursor.execute(f'SELECT COUNT(*) FROM login_logs {where}', tuple(params))
+                return int(cursor.fetchone()[0] or 0)
+        except Exception as e:
+            logger.error(f"查询登录日志数量失败: {e}")
             return 0
 
     def delete_risk_control_log(self, log_id: int) -> bool:

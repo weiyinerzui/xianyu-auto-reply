@@ -26,6 +26,7 @@ import { ItemSearch } from '@/pages/search/ItemSearch'
 import { Users } from '@/pages/admin/Users'
 import { Logs } from '@/pages/admin/Logs'
 import { RiskLogs } from '@/pages/admin/RiskLogs'
+import { LoginLogs } from '@/pages/admin/LoginLogs'
 import { DataManagement } from '@/pages/admin/DataManagement'
 import { DisclaimerModal } from '@/components/common/DisclaimerModal'
 import { verifyToken } from '@/api/auth'
@@ -175,6 +176,7 @@ function App() {
           <Route path="admin/users" element={<Users />} />
           <Route path="admin/logs" element={<Logs />} />
           <Route path="admin/risk-logs" element={<RiskLogs />} />
+          <Route path="admin/login-logs" element={<LoginLogs />} />
           <Route path="admin/data" element={<DataManagement />} />
           <Route path="admin/auto-reply-logs" element={<AutoReplyLogs />} />
           <Route path="admin/intent-stats" element={<IntentStats />} />
