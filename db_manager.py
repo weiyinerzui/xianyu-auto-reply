@@ -191,7 +191,7 @@ ALLOWED_TABLES = frozenset([
     'message_filters', 'quick_phrases', 'auto_reply_message_logs',
     'ai_call_logs', 'llm_capability_cache', 'sales_stage_events',
     'item_replay', 'old_notification_channels', 'legacy_delivery_rules',
-    'old_keywords', 'backup_cookies'
+    'old_keywords', 'backup_cookies', 'login_logs'
 ])
 
 # 已付款订单状态（含退款中：退款中也属于已付款后的售后阶段）
@@ -209,6 +209,11 @@ REFUND_ORDER_STATUSES = frozenset({
 # 只有最近一段时间内的退款/关闭订单才作为强退款信号，
 # 避免买家很久以前关闭的订单让当前咨询永久停留在退款阶段。
 REFUND_ORDER_SIGNAL_DAYS = 30
+
+# 自动补发货只扫「已付款待发货 / 处理中」的订单：
+# unknown（无付款证据）、shipped/completed（已发）、cancelled/refunding（已关/退款）
+# 一律不补发，避免重复发货造成资损。
+REDELIVERY_ORDER_STATUSES = frozenset({'pending_ship', 'processing', '待发货'})
 
 
 class DBManager:
@@ -366,6 +371,7 @@ class DBManager:
                 custom_prompts TEXT,
                 manual_reply_ai_pause_enabled INTEGER DEFAULT 0,
                 manual_reply_ai_pause_minutes INTEGER DEFAULT 10,
+                ai_reply_block_ordered_users INTEGER DEFAULT 0,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 FOREIGN KEY (cookie_id) REFERENCES cookies(id) ON DELETE CASCADE
@@ -630,6 +636,9 @@ class DBManager:
                 order_status TEXT DEFAULT 'unknown',
                 cookie_id TEXT,
                 is_bargain INTEGER DEFAULT 0,
+                delivery_attempts INTEGER DEFAULT 0,
+                last_redelivery_at TIMESTAMP,
+                last_delivery_error TEXT,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 FOREIGN KEY (cookie_id) REFERENCES cookies(id) ON DELETE CASCADE
@@ -895,6 +904,26 @@ class DBManager:
             )
             ''')
 
+            # 创建登录审计日志表（C5）：只记录账号/邮箱/IP/UA/方式/结果，
+            # 绝不写入密码或验证码明文
+            cursor.execute('''
+            CREATE TABLE IF NOT EXISTS login_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                username TEXT,
+                email TEXT,
+                client_ip TEXT,
+                user_agent TEXT,
+                login_type TEXT NOT NULL DEFAULT 'password',
+                success INTEGER NOT NULL DEFAULT 0,
+                reason TEXT,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            ''')
+            cursor.execute('''
+            CREATE INDEX IF NOT EXISTS idx_login_logs_created_at
+            ON login_logs(created_at DESC)
+            ''')
+
             # 创建Token缓存表
             cursor.execute('''
             CREATE TABLE IF NOT EXISTS xy_token_cache (
@@ -922,7 +951,10 @@ class DBManager:
             ('smtp_from', '', '发件人显示名（留空则使用用户名）'),
             ('smtp_use_tls', 'true', '是否启用TLS'),
             ('smtp_use_ssl', 'false', '是否启用SSL'),
-            ('captcha.slider_mode', 'browser', '滑块滑动方式: browser=浏览器自动滑动, real_mouse=真实鼠标滑动')
+            ('captcha.slider_mode', 'browser', '滑块滑动方式: browser=浏览器自动滑动, real_mouse=真实鼠标滑动'),
+            ('auth_denied_ips', '', '登录/注册/发码入口的 IP 黑名单（逗号分隔，留空表示不限制）'),
+            ('auth_trust_forwarded', 'false', '是否信任 X-Forwarded-For 作为客户端 IP（仅反代部署时开启）'),
+            ('blocked_message_ids', '', '额外忽略的消息发送者 ID（逗号分隔；官方机器人与系统通知已内置）')
             ''')
 
             # 插入默认定时任务配置
@@ -933,7 +965,8 @@ class DBManager:
             ('cleanup', '清理任务', 300, 1, '清理过期锁/缓存/日志（默认5分钟）'),
             ('db_backup', '数据库备份', 86400, 1, 'SQLite 数据库备份（默认24小时）'),
             ('delivery_timeout', '发货超时检测', 600, 1, '检测超时未发货订单（默认10分钟）'),
-            ('listing_monitor', '商品监控采集', 600, 1, '商品上新/降价监控（默认10分钟，风控克制不建议更短间隔）')
+            ('listing_monitor', '商品监控采集', 600, 1, '商品上新/降价监控（默认10分钟，风控克制不建议更短间隔）'),
+            ('redelivery', '自动补发货', 600, 1, '补发未成功发货的订单（每单冷却10分钟、最多3次）')
             ''')
 
             # 检查并升级数据库
@@ -974,6 +1007,11 @@ class DBManager:
             self._migrate_ai_phase3(cursor)
         except Exception as e:
             logger.error(f"AI Phase 3 数据库迁移失败（记忆库功能可能不可用）: {e}")
+
+        try:
+            self._migrate_redelivery_columns(cursor)
+        except Exception as e:
+            logger.error(f"自动补发货数据库迁移失败（补发功能可能不可用）: {e}")
 
         try:
             # 检查cards表是否存在image_url列
@@ -1035,6 +1073,32 @@ class DBManager:
         except Exception as e:
             logger.error(f"数据库迁移前备份失败（继续迁移）: {e}")
             return None
+
+    def _migrate_redelivery_columns(self, cursor):
+        """自动补发货：orders 增加尝试次数 / 最近补发时间 / 最近失败原因
+
+        补发属于「重复发货即资损」的高风险动作，必须能按订单追责，
+        因此把每次尝试的计数、时间和原因都落在订单行上。
+        """
+        migrations = [
+            ('delivery_attempts', 'INTEGER DEFAULT 0'),
+            ('last_redelivery_at', 'TIMESTAMP'),
+            ('last_delivery_error', 'TEXT'),
+        ]
+        try:
+            existing = self._table_columns(cursor, 'orders')
+        except Exception as e:
+            logger.warning(f"读取 orders 表字段失败，跳过补发货迁移: {e}")
+            return
+
+        for column_name, column_type in migrations:
+            if column_name in existing:
+                continue
+            try:
+                cursor.execute(f"ALTER TABLE orders ADD COLUMN {column_name} {column_type}")
+                logger.info(f"数据库迁移：orders 添加 {column_name}")
+            except Exception as e:
+                logger.error(f"数据库迁移失败 orders.{column_name}: {e}")
 
     def _migrate_ai_phase2(self, cursor):
         """迁移 AI 兼容层、售前售后阶段和调用观测字段
@@ -1182,6 +1246,7 @@ class DBManager:
             ('ai_reply_settings', 'request_timeout', 'INTEGER DEFAULT 60'),
             ('ai_reply_settings', 'max_reply_tokens', 'INTEGER DEFAULT 500'),
             ('ai_reply_settings', 'temperature', 'REAL DEFAULT 0.7'),
+            ('ai_reply_settings', 'ai_reply_block_ordered_users', 'INTEGER DEFAULT 0'),
             ('knowledge_suggestions', 'sales_stage', 'TEXT'),
             ('knowledge_suggestions', 'normalized_question', 'TEXT'),
             ('knowledge_suggestions', 'ask_count', 'INTEGER DEFAULT 1'),
@@ -2672,6 +2737,10 @@ class DBManager:
                             pause_minutes = 10
                         update_parts.append('manual_reply_ai_pause_minutes = ?')
                         values.append(max(1, min(pause_minutes, 1440)))
+                    # 已下单用户禁止 AI 回复（默认关）
+                    if 'ai_reply_block_ordered_users' in settings:
+                        update_parts.append('ai_reply_block_ordered_users = ?')
+                        values.append(1 if settings['ai_reply_block_ordered_users'] else 0)
                     
                     # 可选字段：只有明确传入时才更新（支持设置为NULL或空字符串）
                     if 'model_name' in settings:
@@ -2741,8 +2810,9 @@ class DBManager:
                      banned_words, reasoning_model, request_timeout, max_reply_tokens, temperature,
                      max_discount_percent, max_discount_amount, max_bargain_rounds,
                      custom_prompts, manual_reply_ai_pause_enabled, manual_reply_ai_pause_minutes,
+                     ai_reply_block_ordered_users,
                      updated_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
                     ''', (
                         cookie_id,
                         settings.get('ai_enabled', False),
@@ -2767,7 +2837,8 @@ class DBManager:
                         settings.get('max_bargain_rounds', 3),
                         settings.get('custom_prompts', ''),
                         1 if settings.get('manual_reply_ai_pause_enabled') else 0,
-                        max(1, min(int(settings.get('manual_reply_ai_pause_minutes', 10) or 10), 1440))
+                        max(1, min(int(settings.get('manual_reply_ai_pause_minutes', 10) or 10), 1440)),
+                        1 if settings.get('ai_reply_block_ordered_users') else 0
                     ))
                 
                 self.conn.commit()
@@ -2796,7 +2867,8 @@ class DBManager:
                        backup_model_name, backup_api_key, backup_base_url, extra_body_json, fallback_reply,
                        banned_words, reasoning_model, request_timeout, max_reply_tokens, temperature,
                        max_discount_percent, max_discount_amount, max_bargain_rounds,
-                       custom_prompts, manual_reply_ai_pause_enabled, manual_reply_ai_pause_minutes
+                       custom_prompts, manual_reply_ai_pause_enabled, manual_reply_ai_pause_minutes,
+                       ai_reply_block_ordered_users
                 FROM ai_reply_settings WHERE cookie_id = ?
                 ''', (cookie_id,))
 
@@ -2857,6 +2929,7 @@ class DBManager:
                         'custom_prompts': result[20],
                         'manual_reply_ai_pause_enabled': bool(result[21]),
                         'manual_reply_ai_pause_minutes': int(result[22]) if result[22] else 10,
+                        'ai_reply_block_ordered_users': bool(result[23]),
                         'config_sources': {
                             'model_name': 'account' if account_model else 'system',
                             'api_key': 'account' if account_api_key else 'system',
@@ -2890,6 +2963,7 @@ class DBManager:
                         'custom_prompts': '',
                         'manual_reply_ai_pause_enabled': False,
                         'manual_reply_ai_pause_minutes': 10,
+                        'ai_reply_block_ordered_users': False,
                         'config_sources': {
                             'model_name': 'system',
                             'api_key': 'system',
@@ -2923,6 +2997,7 @@ class DBManager:
                     'custom_prompts': '',
                     'manual_reply_ai_pause_enabled': False,
                     'manual_reply_ai_pause_minutes': 10,
+                    'ai_reply_block_ordered_users': False,
                     'config_sources': {
                         'model_name': 'fallback',
                         'api_key': 'fallback',
@@ -7598,6 +7673,28 @@ class DBManager:
                 logger.error(f"查询买家订单信号失败: {e}")
                 return result
 
+    def has_order_for_buyer(self, cookie_id: str, buyer_id: str) -> bool:
+        """该买家在当前账号下是否存在任何订单（B7：已下单用户不走 AI）。
+
+        注意：只认非空的 cookie_id / buyer_id，避免脏数据把所有人都命中；
+        查询失败按「无订单」降级，宁可多回一句 AI 也不要误伤未下单买家。
+        """
+        cookie_key = str(cookie_id or '').strip()
+        buyer_key = str(buyer_id or '').strip()
+        if not cookie_key or not buyer_key:
+            return False
+        with self.lock:
+            try:
+                cursor = self.conn.cursor()
+                cursor.execute(
+                    "SELECT 1 FROM orders WHERE cookie_id = ? AND buyer_id = ? LIMIT 1",
+                    (cookie_key, buyer_key),
+                )
+                return cursor.fetchone() is not None
+            except Exception as e:
+                logger.error(f"查询买家订单存在性失败: {e}")
+                return False
+
     def get_order_by_id(self, order_id: str):
         """根据订单ID获取订单信息"""
         with self.lock:
@@ -7631,6 +7728,81 @@ class DBManager:
             except Exception as e:
                 logger.error(f"获取订单信息失败: {order_id} - {e}")
                 return None
+
+    def get_redelivery_candidates(self, limit: int = 5, cooldown_minutes: int = 10,
+                                   max_attempts: int = 3, max_age_hours: int = 24) -> List[Dict]:
+        """查询可自动补发货的订单（已付款待发货/处理中、未超次数、已过冷却）。
+
+        补发是「重复发货即资损」的高风险动作，这里把全部护栏放在查询里：
+        - 只认已付款待发货 / 处理中的状态，unknown/已发货/已关闭/退款一律不补；
+        - delivery_attempts 达到上限即不再返回；
+        - 距上次补发不足冷却时间的不返回；
+        - 只补最近 max_age_hours 内创建的订单，避免翻旧账。
+        """
+        statuses = sorted(REDELIVERY_ORDER_STATUSES)
+        placeholders = ', '.join('?' for _ in statuses)
+        limit = max(1, min(int(limit), 50))
+        cooldown = max(1, int(cooldown_minutes))
+        max_attempts = max(1, int(max_attempts))
+        max_age_hours = max(1, int(max_age_hours))
+
+        with self.lock:
+            try:
+                cursor = self.conn.cursor()
+                cursor.execute(f'''
+                SELECT order_id, item_id, buyer_id, cookie_id, order_status,
+                       COALESCE(delivery_attempts, 0), last_redelivery_at, created_at
+                FROM orders
+                WHERE cookie_id IS NOT NULL AND cookie_id != ''
+                  AND buyer_id IS NOT NULL AND buyer_id != ''
+                  AND item_id IS NOT NULL AND item_id != ''
+                  AND order_status IN ({placeholders})
+                  AND COALESCE(delivery_attempts, 0) < ?
+                  AND created_at >= datetime('now', ?)
+                  AND (last_redelivery_at IS NULL OR last_redelivery_at <= datetime('now', ?))
+                ORDER BY created_at ASC
+                LIMIT ?
+                ''', (*statuses, max_attempts, f'-{max_age_hours} hours',
+                      f'-{cooldown} minutes', limit))
+
+                columns = [description[0] for description in cursor.description]
+                candidates = []
+                for row in cursor.fetchall():
+                    info = dict(zip(columns, row))
+                    info['delivery_attempts'] = int(info.get('delivery_attempts') or 0)
+                    candidates.append(info)
+                return candidates
+            except Exception as e:
+                logger.error(f"查询补发货候选订单失败: {e}")
+                return []
+
+    def record_redelivery_attempt(self, order_id: str, success: bool,
+                                  error_message: str = None) -> bool:
+        """记录一次补发尝试（次数 +1、刷新冷却时间、写入原因）。
+
+        只负责记账，不改订单状态：成功时由 XianyuLive.mark_delivery_sent
+        经订单状态处理器写入 shipped，避免绕过状态机历史。
+        """
+        if not order_id:
+            return False
+        reason = (str(error_message) if error_message else '')[:500] or None
+        with self.lock:
+            try:
+                cursor = self.conn.cursor()
+                cursor.execute('''
+                UPDATE orders
+                SET delivery_attempts = COALESCE(delivery_attempts, 0) + 1,
+                    last_redelivery_at = CURRENT_TIMESTAMP,
+                    last_delivery_error = ?,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE order_id = ?
+                ''', (None if success else reason, order_id))
+                self.conn.commit()
+                return cursor.rowcount > 0
+            except Exception as e:
+                logger.error(f"记录补发尝试失败: {order_id} - {e}")
+                self.conn.rollback()
+                return False
 
     def delete_order(self, order_id: str):
         """删除订单"""
@@ -8241,6 +8413,109 @@ class DBManager:
                 return cursor.fetchone()[0]
         except Exception as e:
             logger.error(f"获取风控日志数量失败: {e}")
+            return 0
+
+    def add_login_log(self, username: str = None, email: str = None,
+                      client_ip: str = None, user_agent: str = None,
+                      login_type: str = 'password', success: bool = False,
+                      reason: str = None) -> bool:
+        """写入登录/注册审计日志（C5）。
+
+        ⚠️ 调用方只允许传账号标识与结果，**不得传密码或验证码明文**。
+        所有字段统一截断，避免异常长输入撑爆表。
+        """
+        def _clean(value, max_len):
+            if value is None:
+                return None
+            text = str(value).strip()
+            return text[:max_len] if text else None
+
+        try:
+            with self.lock:
+                cursor = self.conn.cursor()
+                cursor.execute('''
+                    INSERT INTO login_logs
+                    (username, email, client_ip, user_agent, login_type, success, reason)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                ''', (
+                    _clean(username, 64),
+                    _clean(email, 254),
+                    _clean(client_ip, 64),
+                    _clean(user_agent, 300),
+                    _clean(login_type, 32) or 'unknown',
+                    1 if success else 0,
+                    _clean(reason, 200),
+                ))
+                self.conn.commit()
+                return True
+        except Exception as e:
+            logger.error(f"写入登录日志失败: {e}")
+            return False
+
+    def get_login_logs(self, limit: int = 100, offset: int = 0,
+                       success: bool = None, login_type: str = None,
+                       client_ip: str = None) -> List[Dict]:
+        """查询登录审计日志（管理员只读），按时间倒序。"""
+        limit = max(1, min(int(limit), 500))
+        offset = max(0, int(offset))
+        conditions = []
+        params: List = []
+        if success is not None:
+            conditions.append("success = ?")
+            params.append(1 if success else 0)
+        if login_type:
+            conditions.append("login_type = ?")
+            params.append(str(login_type))
+        if client_ip:
+            conditions.append("client_ip = ?")
+            params.append(str(client_ip))
+        where = f"WHERE {' AND '.join(conditions)}" if conditions else ""
+
+        try:
+            with self.lock:
+                cursor = self.conn.cursor()
+                cursor.execute(f'''
+                    SELECT id, username, email, client_ip, user_agent,
+                           login_type, success, reason, created_at
+                    FROM login_logs
+                    {where}
+                    ORDER BY id DESC
+                    LIMIT ? OFFSET ?
+                ''', (*params, limit, offset))
+                columns = [description[0] for description in cursor.description]
+                logs = []
+                for row in cursor.fetchall():
+                    item = dict(zip(columns, row))
+                    item['success'] = bool(item.get('success'))
+                    logs.append(item)
+                return logs
+        except Exception as e:
+            logger.error(f"查询登录日志失败: {e}")
+            return []
+
+    def get_login_logs_count(self, success: bool = None,
+                             login_type: str = None,
+                             client_ip: str = None) -> int:
+        """登录审计日志总数（分页用）。"""
+        conditions = []
+        params: List = []
+        if success is not None:
+            conditions.append("success = ?")
+            params.append(1 if success else 0)
+        if login_type:
+            conditions.append("login_type = ?")
+            params.append(str(login_type))
+        if client_ip:
+            conditions.append("client_ip = ?")
+            params.append(str(client_ip))
+        where = f"WHERE {' AND '.join(conditions)}" if conditions else ""
+        try:
+            with self.lock:
+                cursor = self.conn.cursor()
+                cursor.execute(f'SELECT COUNT(*) FROM login_logs {where}', tuple(params))
+                return int(cursor.fetchone()[0] or 0)
+        except Exception as e:
+            logger.error(f"查询登录日志数量失败: {e}")
             return 0
 
     def delete_risk_control_log(self, log_id: int) -> bool:

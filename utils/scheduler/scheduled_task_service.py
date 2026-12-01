@@ -27,6 +27,7 @@ DEFAULT_CONFIGS: Dict[str, dict] = {
     "db_backup": {"interval_seconds": 86400, "enabled": True},
     "delivery_timeout": {"interval_seconds": 600, "enabled": True},
     "listing_monitor": {"interval_seconds": 600, "enabled": True},
+    "redelivery": {"interval_seconds": 600, "enabled": True},
 }
 
 

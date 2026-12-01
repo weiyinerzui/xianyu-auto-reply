@@ -956,6 +956,10 @@ class XianyuLive:
     def mark_delivery_sent(self, order_id: str):
         """标记订单已发货"""
         self.delivery_sent_orders.add(order_id)
+        # 记录发货时间，使 can_auto_delivery 的 10 分钟冷却真正生效
+        # （历史代码只读不写 last_delivery_time，冷却判断一直是空转）
+        if order_id:
+            self.last_delivery_time[order_id] = time.time()
         logger.info(f"【{self.cookie_id}】订单 {order_id} 已标记为发货")
         
         # 更新订单状态为已发货
@@ -3997,6 +4001,22 @@ class XianyuLive:
                 logger.warning(f"账号 {self.cookie_id} 未启用AI回复")
                 return None
 
+            # B7：已下单用户禁止 AI 回复（账号开关，默认关闭）。
+            # 命中后返回 None，让上游落到默认回复，售后场景仍有人工兜底话术。
+            if ai_settings is not None and ai_settings.get('ai_reply_block_ordered_users'):
+                try:
+                    from utils.ordered_user_guard import should_skip_ai_for_ordered_user
+                    if should_skip_ai_for_ordered_user(ai_settings, self.cookie_id, send_user_id):
+                        logger.info(
+                            f"【{self.cookie_id}】买家 {send_user_id} 已下单，"
+                            f"按账号设置跳过AI回复，改用默认回复"
+                        )
+                        return None
+                except Exception as order_err:
+                    logger.warning(
+                        f"【{self.cookie_id}】已下单用户判断失败，继续走AI: {self._safe_str(order_err)}"
+                    )
+
             # 人工接管后仅暂停 AI（按 账号+买家+商品 精确维度）；关键词与默认回复不受影响
             if ai_settings is not None and ai_settings.get('manual_reply_ai_pause_enabled'):
                 remaining = pause_manager.get_remaining_ai_pause_time(
@@ -6158,6 +6178,18 @@ class XianyuLive:
         await ws.send(json.dumps(msg))
 
     async def send_msg(self, ws, cid, toid, text):
+        # B8：绝不向闲鱼官方机器人/系统通知发送消息（发送前兜底拦截）
+        try:
+            from utils.message_guards import is_blocked_sender
+            if is_blocked_sender(toid, cid):
+                logger.warning(
+                    f"【{self.cookie_id}】拒绝向闲鱼官方机器人/系统通知发送消息: "
+                    f"toid={toid}, cid={cid}"
+                )
+                return
+        except Exception as guard_err:
+            logger.debug(f"发送前官方账号判断异常（不影响正常发送）: {self._safe_str(guard_err)}")
+
         text = {
             "contentType": 1,
             "text": {
@@ -8695,6 +8727,17 @@ class XianyuLive:
                 logger.error(f"消息格式错误，期望字典但得到: {type(message)}")
                 logger.warning(f"消息内容: {message}")
                 return
+
+            # B8：官方机器人 / 系统通知不是买家，任何自动回复都没有意义，直接丢弃
+            try:
+                from utils.message_guards import message_targets_blocked_account
+                if message_targets_blocked_account(message):
+                    logger.info(
+                        f"【{self.cookie_id}】消息来自闲鱼官方机器人/系统通知，跳过处理"
+                    )
+                    return
+            except Exception as guard_err:
+                logger.debug(f"官方账号消息判断异常（不影响正常流程）: {self._safe_str(guard_err)}")
 
             # 【消息接收标识】记录收到消息的时间，用于控制Cookie刷新
             self.last_message_received_time = time.time()

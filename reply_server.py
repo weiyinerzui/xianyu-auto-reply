@@ -27,6 +27,7 @@ from utils import knowledge_base_builder
 from utils.qr_login import qr_login_manager
 from utils.xianyu_utils import trans_cookies
 from utils.image_utils import image_manager
+from utils import login_audit
 
 from loguru import logger
 
@@ -643,9 +644,8 @@ async def register_route():
 
 
 
-# 登录接口
-@app.post('/login')
-async def login(request: LoginRequest, req: Request = None):
+# 登录接口实现（入口层由下方 login 路由负责黑名单与审计）
+async def _login_impl(request: LoginRequest, req: Request = None):
     from db_manager import db_manager
     
     # 获取客户端IP（安全修复：登录失败锁定）
@@ -798,6 +798,43 @@ async def login(request: LoginRequest, req: Request = None):
             success=False,
             message="请提供有效的登录信息"
         )
+
+
+# 登录接口（入口层：IP 黑名单 + 登录审计）
+def _login_type_of(request: LoginRequest) -> str:
+    """归一登录方式，仅用于审计，不涉及凭证内容。"""
+    if request.email and request.verification_code:
+        return 'email_code'
+    if request.email and request.password:
+        return 'email_password'
+    return 'password'
+
+
+@app.post('/login')
+async def login(request: LoginRequest, req: Request = None):
+    client_ip = login_audit.client_ip_from_request(req)
+    user_agent = login_audit.user_agent_from_request(req)
+    login_type = _login_type_of(request)
+
+    if login_audit.is_ip_denied(client_ip):
+        reason = "访问被拒绝，请联系管理员"
+        logger.warning(f"【{client_ip}】登录被 IP 黑名单拦截")
+        login_audit.record_login_event(
+            username=request.username, email=request.email,
+            client_ip=client_ip, user_agent=user_agent,
+            login_type=login_type, success=False, reason='IP 黑名单',
+        )
+        return LoginResponse(success=False, message=reason)
+
+    response = await _login_impl(request, req)
+    login_audit.record_login_event(
+        username=request.username, email=request.email,
+        client_ip=client_ip, user_agent=user_agent,
+        login_type=login_type,
+        success=bool(getattr(response, 'success', False)),
+        reason=None if getattr(response, 'success', False) else getattr(response, 'message', ''),
+    )
+    return response
 
 
 # 验证token接口
@@ -1151,9 +1188,8 @@ async def geetest_validate(request: GeetestValidateRequest):
         )
 
 
-# 发送验证码接口（需要先验证图形验证码）
-@app.post('/send-verification-code')
-async def send_verification_code(request: SendCodeRequest):
+# 发送验证码接口实现（入口层由下方路由负责黑名单/限流/审计）
+async def _send_verification_code_impl(request: SendCodeRequest):
     from db_manager import db_manager
 
     try:
@@ -1219,9 +1255,41 @@ async def send_verification_code(request: SendCodeRequest):
         )
 
 
-# 用户注册接口
-@app.post('/register')
-async def register(request: RegisterRequest):
+# 发送验证码接口（入口层：IP 黑名单 + IP/邮箱限流 + 审计）
+@app.post('/send-verification-code')
+async def send_verification_code(request: SendCodeRequest, req: Request = None):
+    client_ip = login_audit.client_ip_from_request(req)
+    user_agent = login_audit.user_agent_from_request(req)
+
+    if login_audit.is_ip_denied(client_ip):
+        logger.warning(f"【{client_ip}】发送验证码被 IP 黑名单拦截")
+        login_audit.record_login_event(
+            email=request.email, client_ip=client_ip, user_agent=user_agent,
+            login_type='send_code', success=False, reason='IP 黑名单',
+        )
+        return SendCodeResponse(success=False, message="访问被拒绝，请联系管理员")
+
+    allowed, _blocked = login_audit.check_send_code_allowed(client_ip, request.email)
+    if not allowed:
+        logger.warning(f"【{client_ip}】发送验证码过于频繁: {request.email}")
+        login_audit.record_login_event(
+            email=request.email, client_ip=client_ip, user_agent=user_agent,
+            login_type='send_code', success=False, reason='发送频率超限',
+        )
+        return SendCodeResponse(success=False, message="验证码发送过于频繁，请稍后再试")
+
+    response = await _send_verification_code_impl(request)
+    login_audit.record_login_event(
+        email=request.email, client_ip=client_ip, user_agent=user_agent,
+        login_type='send_code',
+        success=bool(getattr(response, 'success', False)),
+        reason=None if getattr(response, 'success', False) else getattr(response, 'message', ''),
+    )
+    return response
+
+
+# 用户注册接口实现（入口层由下方路由负责黑名单/限流/审计）
+async def _register_impl(request: RegisterRequest):
     from db_manager import db_manager
 
     # 检查注册是否开启
@@ -1282,6 +1350,46 @@ async def register(request: RegisterRequest):
             success=False,
             message="注册失败，请稍后重试"
         )
+
+
+# 用户注册接口（入口层：IP 黑名单 + IP/邮箱限流 + 审计）
+@app.post('/register')
+async def register(request: RegisterRequest, req: Request = None):
+    from db_manager import db_manager
+
+    client_ip = login_audit.client_ip_from_request(req)
+    user_agent = login_audit.user_agent_from_request(req)
+
+    if login_audit.is_ip_denied(client_ip):
+        logger.warning(f"【{client_ip}】注册被 IP 黑名单拦截")
+        login_audit.record_login_event(
+            username=request.username, email=request.email,
+            client_ip=client_ip, user_agent=user_agent,
+            login_type='register', success=False, reason='IP 黑名单',
+        )
+        return RegisterResponse(success=False, message="访问被拒绝，请联系管理员")
+
+    # 注册关闭时不占用限流额度，交给实现返回明确提示
+    if db_manager.get_system_setting('registration_enabled') == 'true':
+        allowed, _blocked = login_audit.check_register_allowed(client_ip, request.email)
+        if not allowed:
+            logger.warning(f"【{client_ip}】注册过于频繁: {request.email}")
+            login_audit.record_login_event(
+                username=request.username, email=request.email,
+                client_ip=client_ip, user_agent=user_agent,
+                login_type='register', success=False, reason='注册频率超限',
+            )
+            return RegisterResponse(success=False, message="注册过于频繁，请稍后再试")
+
+    response = await _register_impl(request)
+    login_audit.record_login_event(
+        username=request.username, email=request.email,
+        client_ip=client_ip, user_agent=user_agent,
+        login_type='register',
+        success=bool(getattr(response, 'success', False)),
+        reason=None if getattr(response, 'success', False) else getattr(response, 'message', ''),
+    )
+    return response
 
 
 # ------------------------- 发送消息接口 -------------------------
@@ -3177,6 +3285,12 @@ def update_system_setting(key: str, setting_data: SystemSettingIn, _: None = Dep
 
         success = db_manager.set_system_setting(key, setting_data.value, setting_data.description)
         if success:
+            # 认证相关设置改了要让限流/黑名单缓存立刻失效，否则最多延迟 60 秒
+            if key.startswith('auth_'):
+                login_audit.clear_settings_cache()
+            if key == 'blocked_message_ids':
+                from utils.message_guards import clear_cache as clear_blocked_ids_cache
+                clear_blocked_ids_cache()
             return {'msg': 'system setting updated'}
         else:
             raise HTTPException(status_code=400, detail='更新失败')
@@ -3234,7 +3348,7 @@ async def trigger_scheduled_task(task_code: str, _: None = Depends(require_auth)
     """手动触发定时任务"""
     try:
         from utils.scheduler.global_runner import global_task_runner
-        if task_code in ('db_backup', 'delivery_timeout', 'listing_monitor'):
+        if task_code in ('db_backup', 'delivery_timeout', 'listing_monitor', 'redelivery'):
             result = await global_task_runner.trigger_task(task_code)
             return {'success': True, 'message': result}
         return {'success': False, 'message': f'任务 {task_code} 为实例级任务，无法手动触发'}
@@ -5311,6 +5425,8 @@ class AIReplySettings(BaseModel):
     # 人工接管：开启后卖家手动回复只暂停该买家该商品的 AI，关键词/默认回复继续生效
     manual_reply_ai_pause_enabled: Optional[bool] = None
     manual_reply_ai_pause_minutes: Optional[int] = None
+    # 已下单用户禁止 AI 回复（默认关闭；命中后落默认回复）
+    ai_reply_block_ordered_users: Optional[bool] = None
 
 
 class SuggestionBatchRequest(BaseModel):
@@ -6315,6 +6431,38 @@ async def get_admin_risk_control_logs(
 
     except Exception as e:
         log_with_user('error', f"查询风控日志失败: {str(e)}", admin_user)
+        return {"success": False, "message": f"查询失败: {str(e)}", "data": [], "total": 0}
+
+
+@app.get('/admin/login-logs')
+async def get_admin_login_logs(
+    success: bool = None,
+    login_type: str = None,
+    client_ip: str = None,
+    limit: int = 100,
+    offset: int = 0,
+    admin_user: Dict[str, Any] = Depends(require_admin)
+):
+    """获取登录审计日志（管理员专用，只读）"""
+    try:
+        limit = max(1, min(int(limit), 500))
+        offset = max(0, int(offset))
+        logs = db_manager.get_login_logs(
+            limit=limit, offset=offset, success=success,
+            login_type=login_type, client_ip=client_ip,
+        )
+        total_count = db_manager.get_login_logs_count(
+            success=success, login_type=login_type, client_ip=client_ip,
+        )
+        return {
+            "success": True,
+            "data": logs,
+            "total": total_count,
+            "limit": limit,
+            "offset": offset,
+        }
+    except Exception as e:
+        logger.error(f"查询登录日志失败: {e}")
         return {"success": False, "message": f"查询失败: {str(e)}", "data": [], "total": 0}
 
 

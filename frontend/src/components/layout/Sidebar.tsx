@@ -24,6 +24,8 @@ import {
   AlertTriangle,
   Brain,
   Radar,
+  KeyRound,
+
 } from 'lucide-react'
 import { useAuthStore } from '@/store/authStore'
 import { useUIStore } from '@/store/uiStore'
@@ -59,6 +61,7 @@ const adminNavItems: NavItem[] = [
   { icon: UserCog, label: '用户管理', path: '/admin/users', adminOnly: true },
   { icon: FileText, label: '系统日志', path: '/admin/logs', adminOnly: true },
   { icon: Shield, label: '风控日志', path: '/admin/risk-logs', adminOnly: true },
+  { icon: KeyRound, label: '登录日志', path: '/admin/login-logs', adminOnly: true },
   { icon: Database, label: '数据管理', path: '/admin/data', adminOnly: true },
   { icon: FileText, label: '回复日志', path: '/admin/auto-reply-logs', adminOnly: true },
   { icon: Brain, label: '意图统计', path: '/admin/intent-stats', adminOnly: true },
