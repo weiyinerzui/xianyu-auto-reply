@@ -921,7 +921,8 @@ class DBManager:
             ('smtp_use_ssl', 'false', '是否启用SSL'),
             ('captcha.slider_mode', 'browser', '滑块滑动方式: browser=浏览器自动滑动, real_mouse=真实鼠标滑动'),
             ('auth_denied_ips', '', '登录/注册/发码入口的 IP 黑名单（逗号分隔，留空表示不限制）'),
-            ('auth_trust_forwarded', 'false', '是否信任 X-Forwarded-For 作为客户端 IP（仅反代部署时开启）')
+            ('auth_trust_forwarded', 'false', '是否信任 X-Forwarded-For 作为客户端 IP（仅反代部署时开启）'),
+            ('blocked_message_ids', '', '额外忽略的消息发送者 ID（逗号分隔；官方机器人与系统通知已内置）')
             ''')
 
             # 插入默认定时任务配置

@@ -3242,6 +3242,9 @@ def update_system_setting(key: str, setting_data: SystemSettingIn, _: None = Dep
             # 认证相关设置改了要让限流/黑名单缓存立刻失效，否则最多延迟 60 秒
             if key.startswith('auth_'):
                 login_audit.clear_settings_cache()
+            if key == 'blocked_message_ids':
+                from utils.message_guards import clear_cache as clear_blocked_ids_cache
+                clear_blocked_ids_cache()
             return {'msg': 'system setting updated'}
         else:
             raise HTTPException(status_code=400, detail='更新失败')

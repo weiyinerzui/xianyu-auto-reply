@@ -6115,6 +6115,18 @@ class XianyuLive:
         await ws.send(json.dumps(msg))
 
     async def send_msg(self, ws, cid, toid, text):
+        # B8：绝不向闲鱼官方机器人/系统通知发送消息（发送前兜底拦截）
+        try:
+            from utils.message_guards import is_blocked_sender
+            if is_blocked_sender(toid, cid):
+                logger.warning(
+                    f"【{self.cookie_id}】拒绝向闲鱼官方机器人/系统通知发送消息: "
+                    f"toid={toid}, cid={cid}"
+                )
+                return
+        except Exception as guard_err:
+            logger.debug(f"发送前官方账号判断异常（不影响正常发送）: {self._safe_str(guard_err)}")
+
         text = {
             "contentType": 1,
             "text": {
@@ -8652,6 +8664,17 @@ class XianyuLive:
                 logger.error(f"消息格式错误，期望字典但得到: {type(message)}")
                 logger.warning(f"消息内容: {message}")
                 return
+
+            # B8：官方机器人 / 系统通知不是买家，任何自动回复都没有意义，直接丢弃
+            try:
+                from utils.message_guards import message_targets_blocked_account
+                if message_targets_blocked_account(message):
+                    logger.info(
+                        f"【{self.cookie_id}】消息来自闲鱼官方机器人/系统通知，跳过处理"
+                    )
+                    return
+            except Exception as guard_err:
+                logger.debug(f"官方账号消息判断异常（不影响正常流程）: {self._safe_str(guard_err)}")
 
             # 【消息接收标识】记录收到消息的时间，用于控制Cookie刷新
             self.last_message_received_time = time.time()
