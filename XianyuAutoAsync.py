@@ -4096,6 +4096,8 @@ class XianyuLive:
             from db_manager import db_manager
             import aiohttp
             import hashlib
+            from utils.notification_types import notification_type_enabled
+            from utils.notification_template import render_notification_template
 
             # 过滤系统默认消息，不发送通知
             system_messages = [
@@ -4142,7 +4144,7 @@ class XianyuLive:
 
             logger.info(f"📱 找到 {len(notifications)} 个通知渠道配置")
 
-            # 构建通知消息
+            # 构建通知消息（系统默认正文；渠道配置了模板时在发送时逐渠道渲染）
             notification_msg = f"🚨 接收消息通知\n\n" \
                              f"账号: {self.cookie_id}\n" \
                              f"买家: {send_user_name} (ID: {send_user_id})\n" \
@@ -4151,12 +4153,28 @@ class XianyuLive:
                              f"消息内容: {send_message}\n" \
                              f"时间: {time.strftime('%Y-%m-%d %H:%M:%S')}\n\n"
 
+            # 模板变量上下文（与上方正文字段一致）
+            chat_context = {
+                'account': self.cookie_id,
+                'buyer_nick': send_user_name,
+                'buyer_id': send_user_id,
+                'message': send_message,
+                'item_id': item_id or '未知',
+                'chat_id': chat_id or '未知',
+                'time': time.strftime('%Y-%m-%d %H:%M:%S'),
+            }
+
             # 发送通知到各个渠道
             for i, notification in enumerate(notifications, 1):
                 logger.info(f"📱 处理第 {i} 个通知渠道: {notification.get('channel_name', 'Unknown')}")
 
                 if not notification.get('enabled', True):
                     logger.warning(f"📱 通知渠道 {notification.get('channel_name')} 已禁用，跳过")
+                    continue
+
+                # 按事件类型订阅过滤（D1）：未订阅聊天消息的渠道不发送
+                if not notification_type_enabled(notification.get('notify_types'), 'chat'):
+                    logger.info(f"📱 渠道 {notification.get('channel_name')} 未订阅聊天消息通知，跳过")
                     continue
 
                 channel_type = notification.get('channel_type')
@@ -4169,28 +4187,31 @@ class XianyuLive:
                     config_data = self._parse_notification_config(channel_config)
                     logger.info(f"📱 解析后的配置数据: {config_data}")
 
+                    # 渠道级可编辑模板渲染（D2）：无模板时回退默认正文
+                    channel_message = render_notification_template(config_data, 'chat', chat_context, notification_msg)
+
                     match channel_type:
                         case 'ding_talk' | 'dingtalk':
                             logger.info(f"📱 开始发送钉钉通知...")
-                            await self._send_dingtalk_notification(config_data, notification_msg)
+                            await self._send_dingtalk_notification(config_data, channel_message)
                         case 'feishu' | 'lark':
                             logger.info(f"📱 开始发送飞书通知...")
-                            await self._send_feishu_notification(config_data, notification_msg)
+                            await self._send_feishu_notification(config_data, channel_message)
                         case 'bark':
                             logger.info(f"📱 开始发送Bark通知...")
-                            await self._send_bark_notification(config_data, notification_msg)
+                            await self._send_bark_notification(config_data, channel_message)
                         case 'email':
                             logger.info(f"📱 开始发送邮件通知...")
-                            await self._send_email_notification(config_data, notification_msg)
+                            await self._send_email_notification(config_data, channel_message)
                         case 'webhook':
                             logger.info(f"📱 开始发送Webhook通知...")
-                            await self._send_webhook_notification(config_data, notification_msg)
+                            await self._send_webhook_notification(config_data, channel_message)
                         case 'wechat':
                             logger.info(f"📱 开始发送微信通知...")
-                            await self._send_wechat_notification(config_data, notification_msg)
+                            await self._send_wechat_notification(config_data, channel_message)
                         case 'telegram':
                             logger.info(f"📱 开始发送Telegram通知...")
-                            await self._send_telegram_notification(config_data, notification_msg)
+                            await self._send_telegram_notification(config_data, channel_message)
                         case _:
                             logger.warning(f"📱 不支持的通知渠道类型: {channel_type}")
 
@@ -4773,6 +4794,9 @@ class XianyuLive:
                 logger.warning(f"检测到正常的令牌过期，跳过通知: {error_message}")
                 return
 
+            from utils.notification_types import notification_type_enabled
+            from utils.notification_template import render_notification_template
+
             # 检查是否在冷却期内
             current_time = time.time()
             last_time = self.last_notification_time.get(notification_type, 0)
@@ -4832,10 +4856,25 @@ class XianyuLive:
 
             logger.info(f"准备发送Token刷新异常通知: {self.cookie_id}")
 
+            # 模板变量上下文（account 事件）
+            account_context = {
+                'account': self.cookie_id,
+                'title': 'Token刷新异常',
+                'detail': error_message,
+                'chat_id': chat_id or '未知',
+                'verification_url': verification_url or '未知',
+                'time': time.strftime('%Y-%m-%d %H:%M:%S'),
+            }
+
             # 发送通知到各个渠道
             notification_sent = False
             for notification in notifications:
                 if not notification.get('enabled', True):
+                    continue
+
+                # 按事件类型订阅过滤（D1）：未订阅账号异常的渠道不发送
+                if not notification_type_enabled(notification.get('notify_types'), 'account'):
+                    logger.info(f"渠道 {notification.get('channel_name')} 未订阅账号异常通知，跳过")
                     continue
 
                 channel_type = notification.get('channel_type')
@@ -4844,29 +4883,31 @@ class XianyuLive:
                 try:
                     # 解析配置数据
                     config_data = self._parse_notification_config(channel_config)
+                    # 渠道级可编辑模板渲染（D2）：无模板时回退默认正文
+                    channel_message = render_notification_template(config_data, 'account', account_context, notification_msg)
 
                     match channel_type:
                         case 'ding_talk' | 'dingtalk':
-                            await self._send_dingtalk_notification(config_data, notification_msg)
+                            await self._send_dingtalk_notification(config_data, channel_message)
                             notification_sent = True
                         case 'feishu' | 'lark':
-                            await self._send_feishu_notification(config_data, notification_msg)
+                            await self._send_feishu_notification(config_data, channel_message)
                             notification_sent = True
                         case 'bark':
-                            await self._send_bark_notification(config_data, notification_msg)
+                            await self._send_bark_notification(config_data, channel_message)
                             notification_sent = True
                         case 'email':
                             # 邮件支持附件
-                            await self._send_email_notification(config_data, notification_msg, attachment_path)
+                            await self._send_email_notification(config_data, channel_message, attachment_path)
                             notification_sent = True
                         case 'webhook':
-                            await self._send_webhook_notification(config_data, notification_msg)
+                            await self._send_webhook_notification(config_data, channel_message)
                             notification_sent = True
                         case 'wechat':
-                            await self._send_wechat_notification(config_data, notification_msg)
+                            await self._send_wechat_notification(config_data, channel_message)
                             notification_sent = True
                         case 'telegram':
-                            await self._send_telegram_notification(config_data, notification_msg)
+                            await self._send_telegram_notification(config_data, channel_message)
                             notification_sent = True
                         case _:
                             logger.warning(f"不支持的通知渠道类型: {channel_type}")
@@ -4968,6 +5009,8 @@ class XianyuLive:
         """发送自动发货失败通知"""
         try:
             from db_manager import db_manager
+            from utils.notification_types import notification_type_enabled
+            from utils.notification_template import render_notification_template
 
             # 获取当前账号的通知配置
             notifications = db_manager.get_account_notifications(self.cookie_id)
@@ -4986,43 +5029,63 @@ class XianyuLive:
                                  f"时间: {time.strftime('%Y-%m-%d %H:%M:%S')}\n\n" \
                                  f"请及时处理！"
 
+            # 模板变量上下文（delivery 事件）
+            delivery_context = {
+                'account': self.cookie_id,
+                'buyer_nick': send_user_name,
+                'buyer_id': send_user_id,
+                'item_id': item_id,
+                'chat_id': chat_id or '未知',
+                'result': error_message,
+                'time': time.strftime('%Y-%m-%d %H:%M:%S'),
+            }
+
             # 发送通知到所有已启用的通知渠道
             for notification in notifications:
-                if notification.get('enabled', False):
-                    channel_type = notification.get('channel_type', 'qq')
-                    channel_config = notification.get('channel_config', '')
+                if not notification.get('enabled', False):
+                    continue
 
-                    try:
-                        # 解析配置数据
-                        config_data = self._parse_notification_config(channel_config)
+                # 按事件类型订阅过滤（D1）：未订阅自动发货的渠道不发送
+                if not notification_type_enabled(notification.get('notify_types'), 'delivery'):
+                    logger.info(f"渠道 {notification.get('channel_name')} 未订阅自动发货通知，跳过")
+                    continue
 
-                        match channel_type:
-                            case 'ding_talk' | 'dingtalk':
-                                await self._send_dingtalk_notification(config_data, notification_message)
-                                logger.info(f"已发送自动发货通知到钉钉")
-                            case 'email':
-                                await self._send_email_notification(config_data, notification_message)
-                                logger.info(f"已发送自动发货通知到邮箱")
-                            case 'webhook':
-                                await self._send_webhook_notification(config_data, notification_message)
-                                logger.info(f"已发送自动发货通知到Webhook")
-                            case 'wechat':
-                                await self._send_wechat_notification(config_data, notification_message)
-                                logger.info(f"已发送自动发货通知到微信")
-                            case 'telegram':
-                                await self._send_telegram_notification(config_data, notification_message)
-                                logger.info(f"已发送自动发货通知到Telegram")
-                            case 'bark':
-                                await self._send_bark_notification(config_data, notification_message)
-                                logger.info(f"已发送自动发货通知到Bark")
-                            case 'feishu' | 'lark':
-                                await self._send_feishu_notification(config_data, notification_message)
-                                logger.info(f"已发送自动发货通知到飞书")
-                            case _:
-                                logger.warning(f"不支持的通知渠道类型: {channel_type}")
+                channel_type = notification.get('channel_type', 'qq')
+                channel_config = notification.get('channel_config', '')
 
-                    except Exception as notify_error:
-                        logger.error(f"发送自动发货通知失败: {self._safe_str(notify_error)}")
+                try:
+                    # 解析配置数据
+                    config_data = self._parse_notification_config(channel_config)
+                    # 渠道级可编辑模板渲染（D2）：无模板时回退默认正文
+                    channel_message = render_notification_template(config_data, 'delivery', delivery_context, notification_message)
+
+                    match channel_type:
+                        case 'ding_talk' | 'dingtalk':
+                            await self._send_dingtalk_notification(config_data, channel_message)
+                            logger.info(f"已发送自动发货通知到钉钉")
+                        case 'email':
+                            await self._send_email_notification(config_data, channel_message)
+                            logger.info(f"已发送自动发货通知到邮箱")
+                        case 'webhook':
+                            await self._send_webhook_notification(config_data, channel_message)
+                            logger.info(f"已发送自动发货通知到Webhook")
+                        case 'wechat':
+                            await self._send_wechat_notification(config_data, channel_message)
+                            logger.info(f"已发送自动发货通知到微信")
+                        case 'telegram':
+                            await self._send_telegram_notification(config_data, channel_message)
+                            logger.info(f"已发送自动发货通知到Telegram")
+                        case 'bark':
+                            await self._send_bark_notification(config_data, channel_message)
+                            logger.info(f"已发送自动发货通知到Bark")
+                        case 'feishu' | 'lark':
+                            await self._send_feishu_notification(config_data, channel_message)
+                            logger.info(f"已发送自动发货通知到飞书")
+                        case _:
+                            logger.warning(f"不支持的通知渠道类型: {channel_type}")
+
+                except Exception as notify_error:
+                    logger.error(f"发送自动发货通知失败: {self._safe_str(notify_error)}")
 
         except Exception as e:
             logger.error(f"发送自动发货通知异常: {self._safe_str(e)}")

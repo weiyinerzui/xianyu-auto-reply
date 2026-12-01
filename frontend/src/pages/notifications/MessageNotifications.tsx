@@ -1,8 +1,15 @@
 import { useState, useEffect } from 'react'
 import type { FormEvent } from 'react'
 import { motion } from 'framer-motion'
-import { Mail, RefreshCw, Plus, Trash2, Power, PowerOff, X, Loader2 } from 'lucide-react'
-import { getMessageNotifications, setMessageNotification, getNotificationChannels } from '@/api/notifications'
+import { Mail, RefreshCw, Plus, Trash2, Power, PowerOff, X, Loader2, BellRing } from 'lucide-react'
+import {
+  getMessageNotifications,
+  setMessageNotification,
+  getNotificationChannels,
+  NOTIFICATION_TYPE_OPTIONS,
+  parseNotifyTypes,
+  notifyTypeLabel,
+} from '@/api/notifications'
 import { getAccounts } from '@/api/accounts'
 import { useUIStore } from '@/store/uiStore'
 import { useAuthStore } from '@/store/authStore'
@@ -18,9 +25,12 @@ export function MessageNotifications() {
   const [channels, setChannels] = useState<NotificationChannel[]>([])
   const [accounts, setAccounts] = useState<Account[]>([])
   const [isModalOpen, setIsModalOpen] = useState(false)
+  // null=新增；非 null=编辑已有绑定的订阅
+  const [editingNotification, setEditingNotification] = useState<MessageNotification | null>(null)
   const [formAccountId, setFormAccountId] = useState('')
   const [formChannelId, setFormChannelId] = useState('')
   const [formEnabled, setFormEnabled] = useState(true)
+  const [formNotifyTypes, setFormNotifyTypes] = useState<string[]>(['chat', 'delivery', 'account'])
   const [saving, setSaving] = useState(false)
 
   const loadNotifications = async () => {
@@ -69,7 +79,13 @@ export function MessageNotifications() {
 
   const handleToggleEnabled = async (notification: MessageNotification) => {
     try {
-      await setMessageNotification(notification.cookie_id, notification.channel_id, !notification.enabled)
+      // 启停不变更订阅（后端 notify_types 为空时保留原值）
+      await setMessageNotification(
+        notification.cookie_id,
+        notification.channel_id,
+        !notification.enabled,
+        notification.notify_types,
+      )
       addToast({ type: 'success', message: notification.enabled ? '通知已禁用' : '通知已启用' })
       loadNotifications()
     } catch {
@@ -82,7 +98,12 @@ export function MessageNotifications() {
     try {
       // 后端删除接口需要 notification_id，但我们没有这个字段
       // 改为禁用该通知
-      await setMessageNotification(notification.cookie_id, notification.channel_id, false)
+      await setMessageNotification(
+        notification.cookie_id,
+        notification.channel_id,
+        false,
+        notification.notify_types,
+      )
       addToast({ type: 'success', message: '通知已禁用' })
       loadNotifications()
     } catch {
@@ -91,14 +112,32 @@ export function MessageNotifications() {
   }
 
   const openAddModal = () => {
+    setEditingNotification(null)
     setFormAccountId('')
     setFormChannelId('')
     setFormEnabled(true)
+    setFormNotifyTypes(['chat', 'delivery', 'account'])
+    setIsModalOpen(true)
+  }
+
+  const openEditModal = (notification: MessageNotification) => {
+    setEditingNotification(notification)
+    setFormAccountId(notification.cookie_id)
+    setFormChannelId(String(notification.channel_id))
+    setFormEnabled(notification.enabled)
+    setFormNotifyTypes(parseNotifyTypes(notification.notify_types))
     setIsModalOpen(true)
   }
 
   const closeModal = () => {
     setIsModalOpen(false)
+    setEditingNotification(null)
+  }
+
+  const toggleNotifyType = (type: string) => {
+    setFormNotifyTypes((prev) =>
+      prev.includes(type) ? prev.filter((item) => item !== type) : [...prev, type],
+    )
   }
 
   const handleSubmit = async (e: FormEvent) => {
@@ -111,11 +150,20 @@ export function MessageNotifications() {
       addToast({ type: 'warning', message: '请选择通知渠道' })
       return
     }
+    if (formNotifyTypes.length === 0) {
+      addToast({ type: 'warning', message: '请至少订阅一种事件类型' })
+      return
+    }
 
     setSaving(true)
     try {
-      await setMessageNotification(formAccountId, Number(formChannelId), formEnabled)
-      addToast({ type: 'success', message: '通知已添加' })
+      await setMessageNotification(
+        formAccountId,
+        Number(formChannelId),
+        formEnabled,
+        formNotifyTypes.join(','),
+      )
+      addToast({ type: 'success', message: editingNotification ? '通知订阅已更新' : '通知已添加' })
       closeModal()
       loadNotifications()
     } catch {
@@ -135,7 +183,7 @@ export function MessageNotifications() {
       <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
         <div>
           <h1 className="page-title">消息通知</h1>
-          <p className="page-description">配置关键词触发的消息通知</p>
+          <p className="page-description">配置账号的事件订阅与消息通知渠道</p>
         </div>
         <div className="flex gap-3">
           <button onClick={openAddModal} className="btn-ios-primary ">
@@ -169,6 +217,7 @@ export function MessageNotifications() {
               <tr>
                 <th>账号ID</th>
                 <th>通知渠道</th>
+                <th>订阅事件</th>
                 <th>状态</th>
                 <th>操作</th>
               </tr>
@@ -176,7 +225,7 @@ export function MessageNotifications() {
             <tbody>
               {notifications.length === 0 ? (
                 <tr>
-                  <td colSpan={4} className="text-center py-8 text-gray-500">
+                  <td colSpan={5} className="text-center py-8 text-gray-500">
                     <div className="flex flex-col items-center gap-2">
                       <Mail className="w-12 h-12 text-gray-300" />
                       <p>暂无消息通知配置</p>
@@ -189,6 +238,13 @@ export function MessageNotifications() {
                     <td className="font-medium text-blue-600 dark:text-blue-400">{notification.cookie_id}</td>
                     <td className="text-sm">
                       {notification.channel_name || `渠道 ${notification.channel_id}`}
+                    </td>
+                    <td>
+                      <div className="flex flex-wrap gap-1">
+                        {parseNotifyTypes(notification.notify_types).map((type) => (
+                          <span key={type} className="badge-primary">{notifyTypeLabel(type)}</span>
+                        ))}
+                      </div>
                     </td>
                     <td>
                       {notification.enabled ? (
@@ -211,6 +267,13 @@ export function MessageNotifications() {
                           )}
                         </button>
                         <button
+                          onClick={() => openEditModal(notification)}
+                          className="p-2 rounded-lg hover:bg-gray-100 dark:hover:bg-slate-700 transition-colors"
+                          title="编辑订阅"
+                        >
+                          <BellRing className="w-4 h-4 text-blue-500" />
+                        </button>
+                        <button
                           onClick={() => handleDelete(notification)}
                           className="p-2 rounded-lg hover:bg-red-50 dark:hover:bg-red-900/20 transition-colors"
                           title="删除"
@@ -227,12 +290,14 @@ export function MessageNotifications() {
         </div>
       </motion.div>
 
-      {/* 添加通知弹窗 */}
+      {/* 添加/编辑订阅弹窗 */}
       {isModalOpen && (
         <div className="modal-overlay">
           <div className="modal-content max-w-md">
             <div className="modal-header flex items-center justify-between">
-              <h2 className="text-lg font-semibold">添加消息通知</h2>
+              <h2 className="text-lg font-semibold">
+                {editingNotification ? '编辑事件订阅' : '添加消息通知'}
+              </h2>
               <button onClick={closeModal} className="p-1 hover:bg-gray-100 dark:hover:bg-slate-700 rounded-lg">
                 <X className="w-4 h-4 text-gray-500" />
               </button>
@@ -244,6 +309,7 @@ export function MessageNotifications() {
                   <Select
                     value={formAccountId}
                     onChange={setFormAccountId}
+                    disabled={!!editingNotification}
                     options={[
                       { value: '', label: '请选择账号' },
                       ...accounts.map((account) => ({
@@ -259,6 +325,7 @@ export function MessageNotifications() {
                   <Select
                     value={formChannelId}
                     onChange={setFormChannelId}
+                    disabled={!!editingNotification}
                     options={[
                       { value: '', label: '请选择通知渠道' },
                       ...channels.map((channel) => ({
@@ -268,6 +335,28 @@ export function MessageNotifications() {
                     ]}
                     placeholder="请选择通知渠道"
                   />
+                </div>
+                <div className="input-group">
+                  <label className="input-label">订阅事件类型 *</label>
+                  <div className="space-y-2 pt-1">
+                    {NOTIFICATION_TYPE_OPTIONS.map((option) => (
+                      <label
+                        key={option.value}
+                        className="flex items-center gap-2 text-sm text-slate-700 dark:text-slate-200 cursor-pointer"
+                      >
+                        <input
+                          type="checkbox"
+                          checked={formNotifyTypes.includes(option.value)}
+                          onChange={() => toggleNotifyType(option.value)}
+                          className="h-4 w-4 rounded border-gray-300 text-blue-600 focus:ring-blue-500"
+                        />
+                        {option.label}
+                      </label>
+                    ))}
+                  </div>
+                  <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                    未勾选的事件类型不会通过该渠道发送
+                  </p>
                 </div>
                 <div className="flex items-center justify-between pt-2">
                   <span className="text-sm font-medium text-slate-700 dark:text-slate-200">启用此通知</span>

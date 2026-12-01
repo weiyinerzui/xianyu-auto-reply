@@ -1487,6 +1487,20 @@ class NotificationChannelIn(BaseModel):
     config: str
 
 
+def _validate_channel_templates(config: str) -> None:
+    """校验渠道配置 JSON 里的通知模板，非法时拖 400（D2 入库前校验）"""
+    import json
+    from utils.notification_template import validate_notification_templates
+    try:
+        config_data = json.loads(config) if config else None
+    except (json.JSONDecodeError, TypeError):
+        return  # 模板之外的非 JSON 配置沿用旧兼容逻辑，不在此拦截
+    if isinstance(config_data, dict):
+        error = validate_notification_templates(config_data)
+        if error:
+            raise HTTPException(status_code=400, detail=error)
+
+
 class NotificationChannelUpdate(BaseModel):
     name: str
     config: str
@@ -1496,6 +1510,7 @@ class NotificationChannelUpdate(BaseModel):
 class MessageNotificationIn(BaseModel):
     channel_id: int
     enabled: bool = True
+    notify_types: Optional[str] = None
 
 
 class SystemSettingIn(BaseModel):
@@ -2924,6 +2939,7 @@ def create_notification_channel(channel_data: NotificationChannelIn, current_use
     from db_manager import db_manager
     try:
         user_id = current_user['user_id']
+        _validate_channel_templates(channel_data.config)
         channel_id = db_manager.create_notification_channel(
             channel_data.name,
             channel_data.type,
@@ -2931,6 +2947,8 @@ def create_notification_channel(channel_data: NotificationChannelIn, current_use
             user_id
         )
         return {'msg': 'notification channel created', 'id': channel_id}
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
 
@@ -2955,6 +2973,7 @@ def update_notification_channel(channel_id: int, channel_data: NotificationChann
     """更新通知渠道"""
     from db_manager import db_manager
     try:
+        _validate_channel_templates(channel_data.config)
         success = db_manager.update_notification_channel(
             channel_id,
             channel_data.name,
@@ -3027,7 +3046,7 @@ def get_account_notifications(cid: str, current_user: Dict[str, Any] = Depends(g
 
 @app.post('/message-notifications/{cid}')
 def set_message_notification(cid: str, notification_data: MessageNotificationIn, current_user: Dict[str, Any] = Depends(get_current_user)):
-    """设置账号的消息通知"""
+    """设置账号的消息通知（含事件类型订阅）"""
     from db_manager import db_manager
     try:
         # 检查cookie是否属于当前用户
@@ -3042,7 +3061,16 @@ def set_message_notification(cid: str, notification_data: MessageNotificationIn,
         if not channel:
             raise HTTPException(status_code=404, detail='通知渠道不存在')
 
-        success = db_manager.set_message_notification(cid, notification_data.channel_id, notification_data.enabled)
+        notify_types = None
+        if notification_data.notify_types is not None:
+            try:
+                from utils.notification_types import NotificationTypeValueError, normalize_notification_types
+                notify_types = ','.join(normalize_notification_types(notification_data.notify_types))
+            except NotificationTypeValueError as e:
+                raise HTTPException(status_code=400, detail=str(e))
+
+        success = db_manager.set_message_notification(cid, notification_data.channel_id,
+                                                      notification_data.enabled, notify_types)
         if success:
             return {'msg': 'message notification set'}
         else:
@@ -3051,6 +3079,24 @@ def set_message_notification(cid: str, notification_data: MessageNotificationIn,
         raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+
+
+# ------------------------- 通知模板校验接口 -------------------------
+
+class NotificationTemplateValidateIn(BaseModel):
+    type: str
+    template: str
+
+
+@app.post('/notification-templates/validate')
+def validate_notification_template_route(data: NotificationTemplateValidateIn,
+                                         _: None = Depends(require_auth)):
+    """校验通知模板（前端保存前调用）"""
+    from utils.notification_template import validate_notification_template
+    error = validate_notification_template(data.template, data.type)
+    if error:
+        return {'valid': False, 'error': error}
+    return {'valid': True, 'error': ''}
 
 
 @app.delete('/message-notifications/account/{cid}')
