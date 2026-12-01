@@ -832,6 +832,37 @@ class DBManager:
             )
             ''')
 
+            # 创建商品上新/降价监控任务表（E5 最小版，逻辑见 utils/listing_monitor.py）
+            cursor.execute('''
+            CREATE TABLE IF NOT EXISTS listing_monitor_tasks (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                cookie_id TEXT NOT NULL,
+                keyword TEXT NOT NULL,
+                monitor_type TEXT NOT NULL DEFAULT 'new' CHECK (monitor_type IN ('new','price_drop')),
+                price_min REAL,
+                price_max REAL,
+                sort_str TEXT DEFAULT '',
+                enabled BOOLEAN DEFAULT TRUE,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY (cookie_id) REFERENCES cookies(id) ON DELETE CASCADE
+            )
+            ''')
+
+            # 商品监控价格快照表（UNIQUE(task_id, item_id) 支撑 upsert）
+            cursor.execute('''
+            CREATE TABLE IF NOT EXISTS listing_monitor_items (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                task_id INTEGER NOT NULL,
+                item_id TEXT NOT NULL,
+                title TEXT,
+                price REAL,
+                first_seen_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                last_seen_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                UNIQUE(task_id, item_id),
+                FOREIGN KEY (task_id) REFERENCES listing_monitor_tasks(id) ON DELETE CASCADE
+            )
+            ''')
+
             # 创建用户设置表
             cursor.execute('''
             CREATE TABLE IF NOT EXISTS user_settings (
@@ -900,7 +931,8 @@ class DBManager:
             ('cookie_refresh', 'Cookie 刷新', 3600, 1, 'Cookie 自动刷新（默认1小时）'),
             ('cleanup', '清理任务', 300, 1, '清理过期锁/缓存/日志（默认5分钟）'),
             ('db_backup', '数据库备份', 86400, 1, 'SQLite 数据库备份（默认24小时）'),
-            ('delivery_timeout', '发货超时检测', 600, 1, '检测超时未发货订单（默认10分钟）')
+            ('delivery_timeout', '发货超时检测', 600, 1, '检测超时未发货订单（默认10分钟）'),
+            ('listing_monitor', '商品监控采集', 600, 1, '商品上新/降价监控（默认10分钟，风控克制不建议更短间隔）')
             ''')
 
             # 检查并升级数据库

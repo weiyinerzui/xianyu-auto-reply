@@ -23,6 +23,7 @@ import {
   PanelLeft,
   AlertTriangle,
   Brain,
+  Radar,
 } from 'lucide-react'
 import { useAuthStore } from '@/store/authStore'
 import { useUIStore } from '@/store/uiStore'
@@ -47,6 +48,7 @@ const mainNavItems: NavItem[] = [
   { icon: Truck, label: '自动发货', path: '/delivery' },
   { icon: Bell, label: '通知渠道', path: '/notification-channels' },
   { icon: MessageCircle, label: '消息通知', path: '/message-notifications' },
+  { icon: Radar, label: '商品监控', path: '/listing-monitor' },
   // { icon: Search, label: '商品搜索', path: '/item-search' },
   { icon: Shield, label: '消息过滤', path: '/message-filters' },
   { icon: MessageCircle, label: '快捷短语', path: '/quick-phrases' },

@@ -1,7 +1,7 @@
 """
 全局定时任务运行器
 
-在 reply_server.py startup 时启动，负责执行全局任务（db_backup、delivery_timeout）。
+在 reply_server.py startup 时启动，负责执行全局任务（db_backup、delivery_timeout、listing_monitor）。
 per-cookie 任务（token_renewal、cookie_refresh、cleanup）仍由 XianyuAutoAsync 实例自行循环。
 """
 from __future__ import annotations
@@ -14,12 +14,14 @@ from loguru import logger
 
 from utils.scheduler.scheduled_task_service import scheduled_task_service
 from utils.scheduler.task_executors import execute_db_backup, execute_delivery_timeout
+from utils.listing_monitor import execute_listing_monitor
 
 
 # 任务代码 -> 执行函数映射
 _TASK_EXECUTORS = {
     "db_backup": execute_db_backup,
     "delivery_timeout": execute_delivery_timeout,
+    "listing_monitor": execute_listing_monitor,
 }
 
 
