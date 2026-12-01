@@ -801,7 +801,7 @@ class XianyuLive:
         # 通知防重复机制
         self.last_notification_time = {}  # 记录每种通知类型的最后发送时间
         self.notification_cooldown = 300  # 5分钟内不重复发送相同类型的通知
-        self.token_refresh_notification_cooldown = 18000  # Token刷新异常通知冷却时间：3小时
+        self.token_refresh_notification_cooldown = 10800  # Token刷新异常通知冷却时间：3小时（10800秒，与上游同语义值对齐；原值18000为5小时，与注释不符）
         self.notification_lock = asyncio.Lock()  # 通知防重复机制的异步锁
 
         # 自动发货防重复机制
@@ -822,7 +822,7 @@ class XianyuLive:
 
         # Cookie刷新定时任务
         self.cookie_refresh_task = None
-        self.cookie_refresh_interval = 1200  # 1小时 = 3600秒
+        self.cookie_refresh_interval = 1200  # Cookie刷新间隔：20分钟（1200秒）。注意：scheduled_tasks 表中 cookie_refresh 的 interval_seconds 才是实际生效值，此值仅为无配置时的回退默认
         self.last_cookie_refresh_time = 0
         self.cookie_refresh_lock = asyncio.Lock()  # 使用Lock防止重复执行Cookie刷新
         self.cookie_refresh_enabled = True  # 是否启用Cookie刷新功能
@@ -4123,9 +4123,6 @@ class XianyuLive:
                         logger.warning(f"📱 通知在冷却期内（剩余 {remaining_seconds} 秒），跳过重复发送 - 账号: {self.cookie_id}, 买家: {send_user_name}, 消息: {send_message[:30]}...")
                         return
                 
-                # 更新通知发送时间
-                self.last_notification_time[notification_hash] = current_time
-                
                 # 清理过期的通知记录（超过1小时的记录）
                 expired_keys = [
                     key for key, timestamp in self.last_notification_time.items()
@@ -4201,6 +4198,10 @@ class XianyuLive:
                     logger.error(f"📱 发送通知失败 ({notification.get('channel_name', 'Unknown')}): {self._safe_str(notify_error)}")
                     import traceback
                     logger.error(f"📱 详细错误信息: {traceback.format_exc()}")
+
+            # 全部渠道尝试完毕后才记录冷却时间戳（与Token刷新通知路径语义一致）：
+            # 此前在发送前就写入，发送失败也会占用冷却位，导致失败后5分钟内不再重试
+            self.last_notification_time[notification_hash] = time.time()
 
         except Exception as e:
             logger.error(f"📱 处理消息通知失败: {self._safe_str(e)}")
@@ -5790,24 +5791,24 @@ class XianyuLive:
             if method == 'POST' and params:
                 logger.warning(f"POST请求参数: {json.dumps(params, ensure_ascii=False)}")
 
-            # 确保session存在
-            if not self.session:
-                await self.create_session()
-
             # 发起HTTP请求
             timeout_obj = aiohttp.ClientTimeout(total=timeout)
 
-            if method == 'GET':
-                async with self.session.get(url, headers=headers, params=params, timeout=timeout_obj) as response:
-                    status_code = response.status
-                    response_text = await response.text()
-            elif method == 'POST':
-                async with self.session.post(url, headers=headers, json=params, timeout=timeout_obj) as response:
-                    status_code = response.status
-                    response_text = await response.text()
-            else:
-                logger.error(f"不支持的HTTP方法: {method}")
-                return None
+            # 安全修复（对齐上游 6be727a）：用户配置的第三方卡券 API 必须用独立的纯净
+            # ClientSession 请求。self.session 的默认头携带卖家完整 Cookie，复用会把
+            # 闲鱼会话 Cookie 泄露给任意外部 URL（实测所有 headers 组合下均会外发）。
+            async with aiohttp.ClientSession() as http_session:
+                if method == 'GET':
+                    async with http_session.get(url, headers=headers, params=params, timeout=timeout_obj) as response:
+                        status_code = response.status
+                        response_text = await response.text()
+                elif method == 'POST':
+                    async with http_session.post(url, headers=headers, json=params, timeout=timeout_obj) as response:
+                        status_code = response.status
+                        response_text = await response.text()
+                else:
+                    logger.error(f"不支持的HTTP方法: {method}")
+                    return None
 
             if status_code == 200:
                 # 尝试解析JSON响应，如果失败则使用原始文本
@@ -8049,9 +8050,6 @@ class XianyuLive:
     async def get_api_reply(self, msg_time, user_url, send_user_id, send_user_name, item_id, send_message, chat_id):
         """调用API获取回复消息"""
         try:
-            if not self.session:
-                await self.create_session()
-
             api_config = AUTO_REPLY.get('api', {})
             timeout = aiohttp.ClientTimeout(total=api_config.get('timeout', 10))
 
@@ -8066,12 +8064,15 @@ class XianyuLive:
                 "chat_id": chat_id
             }
 
-            async with self.session.post(
-                api_config.get('url', 'http://localhost:8080/xianyu/reply'),
-                json=payload,
-                timeout=timeout
-            ) as response:
-                result = await response.json()
+            # 安全修复（对齐上游 6be727a）：外部回复 API 用独立的纯净 ClientSession。
+            # self.session 默认头携带卖家完整 Cookie，复用会泄露给任意外部 URL。
+            async with aiohttp.ClientSession() as http_session:
+                async with http_session.post(
+                    api_config.get('url', 'http://localhost:8080/xianyu/reply'),
+                    json=payload,
+                    timeout=timeout
+                ) as response:
+                    result = await response.json()
 
                 # 将code转换为字符串进行比较，或者直接用数字比较
                 if str(result.get('code')) == '200' or result.get('code') == 200:

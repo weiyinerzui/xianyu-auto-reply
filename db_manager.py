@@ -909,6 +909,19 @@ class DBManager:
             # 执行数据库迁移
             self._migrate_database(cursor)
 
+            # 风控日志重启收尾：上个进程遗留的 processing 状态永远不会再被更新，
+            # 启动时统一标记为 failed，避免脏状态无限累积
+            try:
+                cursor.execute(
+                    "UPDATE risk_control_logs SET processing_status = 'failed', "
+                    "error_message = COALESCE(error_message, '服务重启导致处理中断') "
+                    "WHERE processing_status = 'processing'"
+                )
+                if cursor.rowcount > 0:
+                    logger.info(f"风控日志重启收尾：{cursor.rowcount} 条遗留 processing 记录已标记为 failed")
+            except Exception as cleanup_e:
+                logger.warning(f"风控日志重启收尾失败（不影响启动）: {cleanup_e}")
+
             self.conn.commit()
             logger.info("数据库初始化完成")
         except Exception as e:
