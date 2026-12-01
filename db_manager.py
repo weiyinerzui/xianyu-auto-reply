@@ -824,6 +824,7 @@ class DBManager:
                 cookie_id TEXT NOT NULL,
                 channel_id INTEGER NOT NULL,
                 enabled BOOLEAN DEFAULT TRUE,
+                notify_types TEXT DEFAULT 'chat,delivery,account',
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 FOREIGN KEY (cookie_id) REFERENCES cookies(id) ON DELETE CASCADE,
@@ -1474,6 +1475,13 @@ class DBManager:
                 else:
                     # user_id列存在，更新NULL值
                     self._execute_sql(cursor, "UPDATE delivery_rules SET user_id = ? WHERE user_id IS NULL", (admin_user_id,))
+
+                # 为message_notifications表添加notify_types字段（事件类型订阅，D1）
+                try:
+                    self._execute_sql(cursor, "SELECT notify_types FROM message_notifications LIMIT 1")
+                except sqlite3.OperationalError:
+                    self._execute_sql(cursor, "ALTER TABLE message_notifications ADD COLUMN notify_types TEXT DEFAULT 'chat,delivery,account'")
+                    self._execute_sql(cursor, "UPDATE message_notifications SET notify_types = 'chat,delivery,account' WHERE notify_types IS NULL")
 
                 # 为notification_channels表添加user_id字段（如果不存在）
                 try:
@@ -3197,17 +3205,31 @@ class DBManager:
                 return False
 
     # -------------------- 消息通知配置操作 --------------------
-    def set_message_notification(self, cookie_id: str, channel_id: int, enabled: bool = True) -> bool:
-        """设置账号的消息通知"""
+    def set_message_notification(self, cookie_id: str, channel_id: int, enabled: bool = True,
+                                 notify_types: Optional[str] = None) -> bool:
+        """设置账号的消息通知（含事件类型订阅）。
+
+        notify_types 为 None 时保留原有订阅（INSERT OR REPLACE 会删行重插，必须显式回写），
+        无历史值时回退全类型（chat,delivery,account）。
+        """
+        from utils.notification_types import DEFAULT_NOTIFY_TYPES_TEXT
         with self.lock:
             try:
+                if notify_types is None:
+                    cursor = self.conn.cursor()
+                    cursor.execute(
+                        "SELECT notify_types FROM message_notifications WHERE cookie_id = ? AND channel_id = ?",
+                        (cookie_id, channel_id),
+                    )
+                    row = cursor.fetchone()
+                    notify_types = (row[0] if row and row[0] else None) or DEFAULT_NOTIFY_TYPES_TEXT
                 cursor = self.conn.cursor()
                 cursor.execute('''
-                INSERT OR REPLACE INTO message_notifications (cookie_id, channel_id, enabled)
-                VALUES (?, ?, ?)
-                ''', (cookie_id, channel_id, enabled))
+                INSERT OR REPLACE INTO message_notifications (cookie_id, channel_id, enabled, notify_types)
+                VALUES (?, ?, ?, ?)
+                ''', (cookie_id, channel_id, enabled, notify_types))
                 self.conn.commit()
-                logger.debug(f"设置消息通知: {cookie_id} -> {channel_id}")
+                logger.debug(f"设置消息通知: {cookie_id} -> {channel_id} (notify_types={notify_types})")
                 return True
             except Exception as e:
                 logger.error(f"设置消息通知失败: {e}")
@@ -3220,7 +3242,7 @@ class DBManager:
             try:
                 cursor = self.conn.cursor()
                 cursor.execute('''
-                SELECT mn.id, mn.channel_id, mn.enabled, nc.name, nc.type, nc.config
+                SELECT mn.id, mn.channel_id, mn.enabled, mn.notify_types, nc.name, nc.type, nc.config
                 FROM message_notifications mn
                 JOIN notification_channels nc ON mn.channel_id = nc.id
                 WHERE mn.cookie_id = ? AND nc.enabled = 1
@@ -3233,9 +3255,10 @@ class DBManager:
                         'id': row[0],
                         'channel_id': row[1],
                         'enabled': bool(row[2]),
-                        'channel_name': row[3],
-                        'channel_type': row[4],
-                        'channel_config': row[5]
+                        'notify_types': row[3],
+                        'channel_name': row[4],
+                        'channel_type': row[5],
+                        'channel_config': row[6]
                     })
 
                 return notifications
@@ -3249,7 +3272,7 @@ class DBManager:
             try:
                 cursor = self.conn.cursor()
                 cursor.execute('''
-                SELECT mn.cookie_id, mn.id, mn.channel_id, mn.enabled, nc.name, nc.type, nc.config
+                SELECT mn.cookie_id, mn.id, mn.channel_id, mn.enabled, mn.notify_types, nc.name, nc.type, nc.config
                 FROM message_notifications mn
                 JOIN notification_channels nc ON mn.channel_id = nc.id
                 WHERE nc.enabled = 1
@@ -3266,9 +3289,10 @@ class DBManager:
                         'id': row[1],
                         'channel_id': row[2],
                         'enabled': bool(row[3]),
-                        'channel_name': row[4],
-                        'channel_type': row[5],
-                        'channel_config': row[6]
+                        'notify_types': row[4],
+                        'channel_name': row[5],
+                        'channel_type': row[6],
+                        'channel_config': row[7]
                     })
 
                 return result

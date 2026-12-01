@@ -29,6 +29,28 @@ const serializeChannelConfig = (config: NotificationChannel['config'] | unknown)
   return '{}'
 }
 
+// 通知模板相关常量（与后端 utils/notification_template.py 一致）
+export const TEMPLATE_TYPES = [
+  {
+    type: 'chat' as const,
+    label: '聊天消息模板',
+    configKey: 'chat_template',
+    variables: 'account / buyer_nick / buyer_id / message / item_id / chat_id / time',
+  },
+  {
+    type: 'delivery' as const,
+    label: '自动发货模板',
+    configKey: 'delivery_template',
+    variables: 'account / buyer_nick / buyer_id / item_id / chat_id / result / time',
+  },
+  {
+    type: 'account' as const,
+    label: '账号异常模板',
+    configKey: 'account_template',
+    variables: 'account / title / detail / chat_id / verification_url / time',
+  },
+]
+
 // 获取通知渠道列表
 export const getNotificationChannels = async (): Promise<{ success: boolean; data?: NotificationChannel[] }> => {
   const result = await get<BackendChannel[]>('/notification-channels')
@@ -98,15 +120,38 @@ export const testNotificationChannel = async (_channelId: string): Promise<ApiRe
 
 // ========== 消息通知 ==========
 
-// 后端返回格式: { cookie_id: [ { id, channel_id, enabled, channel_name, channel_type, channel_config } ] }
+// 后端返回格式: { cookie_id: [ { id, channel_id, enabled, notify_types, channel_name, channel_type, channel_config } ] }
 interface BackendNotification {
   id: number
   channel_id: number
   enabled: boolean
+  notify_types?: string
   channel_name?: string
   channel_type?: string
   channel_config?: string
 }
+
+// 通知事件类型选项（与后端 utils/notification_types.py 一致，不含 monitor）
+export const NOTIFICATION_TYPE_OPTIONS = [
+  { value: 'chat', label: '聊天消息' },
+  { value: 'delivery', label: '自动发货' },
+  { value: 'account', label: '账号异常' },
+] as const
+
+// 解析后端返回的订阅文本为选中数组（缺省/脏数据回退全类型）
+export const parseNotifyTypes = (raw?: string): string[] => {
+  const fallback: string[] = NOTIFICATION_TYPE_OPTIONS.map((opt) => opt.value)
+  if (!raw || !raw.trim()) return [...fallback]
+  const selected = raw
+    .split(',')
+    .map((item) => item.trim())
+    .filter((item) => fallback.includes(item))
+  return selected.length > 0 ? selected : [...fallback]
+}
+
+// 通知事件类型中文标签
+export const notifyTypeLabel = (type: string): string =>
+  NOTIFICATION_TYPE_OPTIONS.find((opt) => opt.value === type)?.label || type
 
 // 获取所有消息通知配置
 export const getMessageNotifications = async (): Promise<{ success: boolean; data?: MessageNotification[] }> => {
@@ -121,6 +166,7 @@ export const getMessageNotifications = async (): Promise<{ success: boolean; dat
           channel_id: item.channel_id,
           channel_name: item.channel_name,
           enabled: item.enabled,
+          notify_types: item.notify_types,
         })
       }
     }
@@ -128,9 +174,30 @@ export const getMessageNotifications = async (): Promise<{ success: boolean; dat
   return { success: true, data: notifications }
 }
 
-// 设置消息通知 - 后端接口需要 cookie_id 作为路径参数
-export const setMessageNotification = (cookieId: string, channelId: number, enabled: boolean): Promise<ApiResponse> => {
-  return post(`/message-notifications/${cookieId}`, { channel_id: channelId, enabled })
+// 设置消息通知 - 后端接口需要 cookie_id 作为路径参数；notifyTypes 为空时后端保留原订阅
+export const setMessageNotification = (
+  cookieId: string,
+  channelId: number,
+  enabled: boolean,
+  notifyTypes?: string,
+): Promise<ApiResponse> => {
+  return post(`/message-notifications/${cookieId}`, {
+    channel_id: channelId,
+    enabled,
+    notify_types: notifyTypes,
+  })
+}
+
+// 校验通知模板（保存前调用）
+export const validateNotificationTemplate = async (
+  type: 'chat' | 'delivery' | 'account',
+  template: string,
+): Promise<{ valid: boolean; error: string }> => {
+  const result = await post<{ valid: boolean; error: string }>('/notification-templates/validate', {
+    type,
+    template,
+  })
+  return { valid: !!result?.valid, error: result?.error || '' }
 }
 
 // 删除消息通知
