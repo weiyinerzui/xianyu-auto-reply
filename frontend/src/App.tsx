@@ -24,6 +24,7 @@ import { ItemReplies } from '@/pages/item-replies/ItemReplies'
 import { ItemMemory } from '@/pages/memory/ItemMemory'
 import { ItemSearch } from '@/pages/search/ItemSearch'
 import { ListingMonitor } from '@/pages/monitor/ListingMonitor'
+import { ProductSelection } from '@/pages/selection/ProductSelection'
 import { Users } from '@/pages/admin/Users'
 import { Logs } from '@/pages/admin/Logs'
 import { RiskLogs } from '@/pages/admin/RiskLogs'
@@ -168,6 +169,7 @@ function App() {
           <Route path="message-notifications" element={<MessageNotifications />} />
           <Route path="item-search" element={<ItemSearch />} />
           <Route path="listing-monitor" element={<ListingMonitor />} />
+          <Route path="selection" element={<ProductSelection />} />
           <Route path="settings" element={<Settings />} />
           <Route path="message-filters" element={<MessageFilters />} />
           <Route path="quick-phrases" element={<QuickPhrases />} />

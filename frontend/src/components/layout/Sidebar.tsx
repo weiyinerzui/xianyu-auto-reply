@@ -24,6 +24,7 @@ import {
   AlertTriangle,
   Brain,
   Radar,
+  TrendingUp,
   KeyRound,
 
 } from 'lucide-react'
@@ -51,6 +52,7 @@ const mainNavItems: NavItem[] = [
   { icon: Bell, label: '通知渠道', path: '/notification-channels' },
   { icon: MessageCircle, label: '消息通知', path: '/message-notifications' },
   { icon: Radar, label: '商品监控', path: '/listing-monitor' },
+  { icon: TrendingUp, label: '选品雷达', path: '/selection' },
   // { icon: Search, label: '商品搜索', path: '/item-search' },
   { icon: Shield, label: '消息过滤', path: '/message-filters' },
   { icon: MessageCircle, label: '快捷短语', path: '/quick-phrases' },

@@ -432,12 +432,29 @@ async def _stop_global_scheduler():
     except Exception:
         pass
 
+# 选品雷达：进程重启后把库中残留的 running 扫描标记为 failed
+@app.on_event("startup")
+async def _fail_stale_selection_scans():
+    try:
+        from utils.product_selection.scanner import fail_stale_running_scans
+        fail_stale_running_scans()
+    except Exception as e:
+        logger.warning(f"选品雷达残留扫描清理失败（不影响主功能）: {e}")
+
 # 注册刮刮乐远程控制路由
 if CAPTCHA_ROUTER_AVAILABLE:
     app.include_router(captcha_router)
     logger.info("✅ 已注册刮刮乐远程控制路由: /api/captcha")
 else:
     logger.warning("⚠️ 刮刮乐远程控制路由未注册")
+
+# 注册选品雷达路由（路由模块内函数级导入 reply_server，避免循环导入）
+try:
+    from product_selection_api import router as product_selection_router
+    app.include_router(product_selection_router)
+    logger.info("✅ 已注册选品雷达路由: /api/product-selection")
+except ImportError:
+    logger.warning("⚠️ 选品雷达路由未注册")
 
 # 初始化文件日志收集器
 setup_file_logging()
