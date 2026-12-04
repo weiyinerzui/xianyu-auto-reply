@@ -191,7 +191,8 @@ ALLOWED_TABLES = frozenset([
     'message_filters', 'quick_phrases', 'auto_reply_message_logs',
     'ai_call_logs', 'llm_capability_cache', 'sales_stage_events',
     'item_replay', 'old_notification_channels', 'legacy_delivery_rules',
-    'old_keywords', 'backup_cookies', 'login_logs'
+    'old_keywords', 'backup_cookies', 'login_logs',
+    'selection_scans', 'selection_scan_items'
 ])
 
 # 已付款订单状态（含退款中：退款中也属于已付款后的售后阶段）
@@ -871,6 +872,49 @@ class DBManager:
                 UNIQUE(task_id, item_id),
                 FOREIGN KEY (task_id) REFERENCES listing_monitor_tasks(id) ON DELETE CASCADE
             )
+            ''')
+
+            # 选品雷达：扫描任务表与样本表（逻辑见 utils/product_selection/store.py）
+            cursor.execute('''
+            CREATE TABLE IF NOT EXISTS selection_scans (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                cookie_id TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'running',
+                keywords TEXT NOT NULL,
+                fetch_detail INTEGER NOT NULL DEFAULT 0,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                finished_at TIMESTAMP,
+                error TEXT,
+                result TEXT
+            )
+            ''')
+
+            cursor.execute('''
+            CREATE TABLE IF NOT EXISTS selection_scan_items (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                scan_id INTEGER NOT NULL,
+                keyword TEXT NOT NULL,
+                item_id TEXT NOT NULL,
+                title TEXT,
+                price REAL,
+                want_count INTEGER,
+                browse_count INTEGER,
+                collect_count INTEGER,
+                seller_nick TEXT,
+                seller_rating_count INTEGER,
+                seller_good_rate REAL,
+                seller_sold_total INTEGER,
+                seller_item_count INTEGER,
+                cat_id TEXT,
+                published_at TIMESTAMP,
+                tags TEXT,
+                detail_fetched INTEGER NOT NULL DEFAULT 0
+            )
+            ''')
+
+            cursor.execute('''
+            CREATE INDEX IF NOT EXISTS idx_selection_items_scan ON selection_scan_items(scan_id, keyword)
             ''')
 
             # 创建用户设置表
