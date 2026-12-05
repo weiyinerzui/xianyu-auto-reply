@@ -1041,6 +1041,25 @@ class DBManager:
                 cursor.execute("ALTER TABLE cookies ADD COLUMN pause_duration INTEGER DEFAULT 10")
                 logger.info("数据库迁移完成：添加pause_duration列")
 
+            # 检查 message_notifications 表是否存在 notify_types 列（D1 事件类型订阅）。
+            # 该列的 ALTER 原来只在 update_admin_user_id 里执行，而后者仅当
+            # db_version == '1.0' 时被调用——版本号已升到 1.1+ 的老库永远补不上，
+            # get_account_notifications 会持续报 "no such column: mn.notify_types"。
+            # 这里改为无条件幂等补列（与上面 remark / pause_duration 同一模式）。
+            cursor.execute("PRAGMA table_info(message_notifications)")
+            message_notification_columns = [column[1] for column in cursor.fetchall()]
+            if 'notify_types' not in message_notification_columns:
+                logger.info("添加message_notifications表的notify_types列...")
+                cursor.execute(
+                    "ALTER TABLE message_notifications ADD COLUMN notify_types TEXT "
+                    "DEFAULT 'chat,delivery,account'"
+                )
+                cursor.execute(
+                    "UPDATE message_notifications SET notify_types = 'chat,delivery,account' "
+                    "WHERE notify_types IS NULL"
+                )
+                logger.info("数据库迁移完成：添加notify_types列")
+
         except Exception as e:
             logger.error(f"数据库迁移失败: {e}")
             # 迁移失败不应该阻止程序启动
@@ -1051,6 +1070,14 @@ class DBManager:
         """读取表字段名（表名仅限内部常量，不接受外部输入）"""
         cursor.execute(f"PRAGMA table_info({table_name})")
         return {row[1] for row in cursor.fetchall()}
+
+    @staticmethod
+    def _version_tuple(version: str) -> tuple:
+        """版本号转整数元组（'1.10' → (1, 10)），避免字符串比较把 1.10 当成低于 1.2"""
+        try:
+            return tuple(int(part) for part in str(version).split('.'))
+        except (TypeError, ValueError):
+            return (0,)
 
     def _backup_database_file(self, reason: str) -> Optional[str]:
         """迁移前使用 SQLite backup API 备份数据库，返回备份路径"""
@@ -1409,58 +1436,56 @@ class DBManager:
                 logger.error(f"检查cards表约束时出现未知错误: {e}")
             
     def check_and_upgrade_db(self, cursor):
-        """检查数据库版本并执行必要的升级"""
+        """检查数据库版本并执行必要的升级（版本号按整数元组比较，避免 '1.10' < '1.2' 的字符串坑）"""
         try:
             # 获取当前数据库版本
-            current_version = self.get_system_setting("db_version") or "1.0"
-            logger.info(f"当前数据库版本: {current_version}")
+            raw_version = self.get_system_setting("db_version") or "1.0"
+            current_version = self._version_tuple(raw_version)
+            logger.info(f"当前数据库版本: {raw_version}")
 
-            if current_version == "1.0":
+            if current_version == (1, 0):
                 logger.info("开始升级数据库到版本1.0...")
                 self.update_admin_user_id(cursor)
                 self.set_system_setting("db_version", "1.0", "数据库版本号")
                 logger.info("数据库升级到版本1.0完成")
-            
+
             # 如果版本低于需要升级的版本，执行升级
-            if current_version < "1.1":
+            if current_version < (1, 1):
                 logger.info("开始升级数据库到版本1.1...")
                 self.upgrade_notification_channels_table(cursor)
                 self.set_system_setting("db_version", "1.1", "数据库版本号")
                 logger.info("数据库升级到版本1.1完成")
 
             # 升级到版本1.2 - 支持更多通知渠道类型
-            if current_version < "1.2":
+            if current_version < (1, 2):
                 logger.info("开始升级数据库到版本1.2...")
                 self.upgrade_notification_channels_types(cursor)
                 self.set_system_setting("db_version", "1.2", "数据库版本号")
                 logger.info("数据库升级到版本1.2完成")
 
             # 升级到版本1.3 - 添加关键词类型和图片URL字段
-            if current_version < "1.3":
+            if current_version < (1, 3):
                 logger.info("开始升级数据库到版本1.3...")
                 self.upgrade_keywords_table_for_image_support(cursor)
                 self.set_system_setting("db_version", "1.3", "数据库版本号")
                 logger.info("数据库升级到版本1.3完成")
-            
-            
-            # 升级到版本1.4 - 添加关键词类型和图片URL字段
-            if current_version < "1.4":
+
+            # 升级到版本1.4 - 通知渠道类型（与1.2同一迁移，仅推进版本号）
+            if current_version < (1, 4):
                 logger.info("开始升级数据库到版本1.4...")
                 self.upgrade_notification_channels_types(cursor)
                 self.set_system_setting("db_version", "1.4", "数据库版本号")
                 logger.info("数据库升级到版本1.4完成")
 
             # 升级到版本1.5 - 为cookies表添加账号登录字段
-            if current_version < "1.5":
+            if current_version < (1, 5):
                 logger.info("开始升级数据库到版本1.5...")
-                self.upgrade_cookies_table_for_account_login(cursor)
-                self.set_system_setting("db_version", "1.5", "数据库版本号")
                 self.upgrade_cookies_table_for_account_login(cursor)
                 self.set_system_setting("db_version", "1.5", "数据库版本号")
                 logger.info("数据库升级到版本1.5完成")
 
             # 升级到版本1.6 - 添加fuzzy_match和knowledge_base字段
-            if current_version < "1.6":
+            if current_version < (1, 6):
                 logger.info("开始升级数据库到版本1.6...")
                 self.upgrade_db_to_v1_6(cursor)
                 self.set_system_setting("db_version", "1.6", "数据库版本号")
@@ -1541,12 +1566,8 @@ class DBManager:
                     # user_id列存在，更新NULL值
                     self._execute_sql(cursor, "UPDATE delivery_rules SET user_id = ? WHERE user_id IS NULL", (admin_user_id,))
 
-                # 为message_notifications表添加notify_types字段（事件类型订阅，D1）
-                try:
-                    self._execute_sql(cursor, "SELECT notify_types FROM message_notifications LIMIT 1")
-                except sqlite3.OperationalError:
-                    self._execute_sql(cursor, "ALTER TABLE message_notifications ADD COLUMN notify_types TEXT DEFAULT 'chat,delivery,account'")
-                    self._execute_sql(cursor, "UPDATE message_notifications SET notify_types = 'chat,delivery,account' WHERE notify_types IS NULL")
+                # notify_types 列已移到 _migrate_database 里无条件补列
+                # （这里原来只在 db_version == '1.0' 时执行，1.1+ 的老库永远补不上）
 
                 # 为notification_channels表添加user_id字段（如果不存在）
                 try:
