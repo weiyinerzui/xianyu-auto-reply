@@ -207,3 +207,73 @@ def test_ai_call_stats_percentiles_and_empty_rate(tmp_path):
         assert stats["top_failing_models"] == [{"model": "m1", "failures": 1}]
     finally:
         manager.close()
+
+
+def test_version_tuple_compares_numerically():
+    """版本号按整数元组比较：'1.10' 必须高于 '1.2'（字符串比较会判反）。"""
+    assert DBManager._version_tuple("1.10") > DBManager._version_tuple("1.2")
+    assert DBManager._version_tuple("1.6") == (1, 6)
+    assert DBManager._version_tuple("1.0") < DBManager._version_tuple("1.1")
+
+
+def test_init_db_adds_notify_types_to_legacy_database(tmp_path):
+    """回归：db_version>=1.1 且 message_notifications 缺 notify_types 的老库，
+    init_db 必须无条件补列。
+
+    该列的 ALTER 曾只在 update_admin_user_id（仅 db_version=='1.0' 时才被调用）
+    里执行，1.1+ 的老库永远补不上，get_account_notifications 持续报
+    "no such column: mn.notify_types"。
+    """
+    db_path = tmp_path / "legacy_notify.db"
+    conn = sqlite3.connect(str(db_path))
+    try:
+        conn.executescript(
+            """
+            CREATE TABLE system_settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL,
+                description TEXT,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
+            INSERT INTO system_settings (key, value, description)
+            VALUES ('db_version', '1.6', '数据库版本号');
+
+            -- D1 功能之前的老结构：没有 notify_types 列
+            CREATE TABLE message_notifications (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                cookie_id TEXT NOT NULL,
+                channel_id INTEGER NOT NULL,
+                enabled BOOLEAN DEFAULT TRUE,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
+            """
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    manager = DBManager(db_path=str(db_path))
+    try:
+        assert "notify_types" in _columns(str(db_path), "message_notifications")
+
+        # 补列后，读取账号通知配置的 SQL 能正常执行（原来会报 no such column）
+        with manager.lock:
+            cursor = manager.conn.cursor()
+            cursor.execute(
+                "INSERT INTO notification_channels (name, type, config) VALUES (?, ?, ?)",
+                ("测试渠道", "qq", "{}"),
+            )
+            channel_id = cursor.lastrowid
+            cursor.execute(
+                "INSERT INTO message_notifications (cookie_id, channel_id) VALUES (?, ?)",
+                ("cookie-legacy", channel_id),
+            )
+            manager.conn.commit()
+
+        notifications = manager.get_account_notifications("cookie-legacy")
+        assert len(notifications) == 1
+        # 老行由 ALTER 的 DEFAULT 回填
+        assert notifications[0]["notify_types"] == "chat,delivery,account"
+    finally:
+        manager.close()
