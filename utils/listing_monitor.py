@@ -183,9 +183,12 @@ def build_search_payload(
     sort_value: str = "",
     price_min: Optional[float] = None,
     price_max: Optional[float] = None,
+    extra_search_filter: str = "",
 ) -> str:
     """构造 mtop 搜索接口的 data JSON（payload 结构与上游 xianyu_search_client 一致）。"""
     parts: List[str] = []
+    if extra_search_filter:
+        parts.append(extra_search_filter)
     if price_min is not None or price_max is not None:
         lo = "" if price_min is None else _format_price(price_min)
         hi = "undefined" if price_max is None else _format_price(price_max)
@@ -589,3 +592,133 @@ async def execute_listing_monitor() -> str:
         if index != len(tasks) - 1:
             await asyncio.sleep(TASK_RUN_INTERVAL_SECONDS)
     return f"执行 {len(tasks)} 个任务，采集 {total_fetched} 条，命中 {total_hits} 条"
+
+
+# ==================== 选品雷达：原始搜索响应（供 utils/product_selection 解析） ====================
+
+# mtop 返回中代表“登录态失效”的 ret 码（选品雷达据此判定需要重新登录）
+_LOGIN_EXPIRED_RET_CODES = ("FAIL_SYS_SESSION_EXPIRED",)
+# 响应正文不是 JSON 时的哨兵（_parse_mtop_body 返回，表示验证页特征）
+_NON_JSON_BODY = object()
+# mtop 返回中出现即视为命中风控的标记（选品雷达策略，不可放宽）
+_RISK_CTRL_MARKERS = (
+    "FAIL_SYS_USER_VALIDATE",
+    "RGV587",
+    "FAIL_SYS_ILLEGAL_ACCESS",
+    "哎哟喂",
+    "挤爆",
+    "punish",
+    "captcha",
+)
+
+
+def _parse_mtop_body(text: str, content_type: str) -> Optional[dict]:
+    """把响应正文解析成 dict：非 JSON（Content-Type 不是 JSON 且正文不以 { 开头）→ 哨兵 _NON_JSON_BODY。"""
+    stripped = text.lstrip()
+    if not ('json' in (content_type or '').lower() or stripped.startswith('{')):
+        return _NON_JSON_BODY
+    try:
+        res_json = json.loads(text)
+    except ValueError:
+        return None
+    return res_json if isinstance(res_json, dict) else None
+
+
+def _new_fetch_result() -> Dict[str, Any]:
+    """fetch_search_page / fetch_detail_page 统一的返回骨架。"""
+    return {'success': False, 'res_json': None, 'error': '', 'risk_ctrl': False,
+            'auth_failed': False, 'token_expired': False, 'new_token': '', 'http_status': 0}
+
+
+def _mtop_request_params(api: str, spm_cnt: str, timestamp: str, sign: str) -> Dict[str, str]:
+    """mtop 接口的 GET 参数（搜索与详情共用）。"""
+    return {
+        'jsv': '2.7.2', 'appKey': APP_KEY, 't': timestamp, 'sign': sign, 'v': '1.0',
+        'type': 'originaljson', 'accountSite': 'xianyu', 'dataType': 'json',
+        'timeout': '20000', 'api': api, 'sessionOption': 'AutoLoginOnly', 'spm_cnt': spm_cnt,
+    }
+
+
+async def _read_mtop_response(response: Any) -> Tuple[int, str, str, str]:
+    """读 mtop 响应：返回 (HTTP 状态码, 新令牌, Content-Type, 正文)。须在响应上下文内调用。"""
+    return (int(response.status), _extract_token_from_response(response),
+            response.headers.get('Content-Type', ''), await response.text())
+
+
+def _finalize_fetch_result(result: Dict[str, Any], res_json: Any, label: str) -> Dict[str, Any]:
+    """按 §3.4 / §5 B1 语义给响应体分类（risk_ctrl / auth_failed / token_expired / 成败）。
+
+    res_json 是 _parse_mtop_body 的输出：dict / None（解析失败）/ _NON_JSON_BODY（验证页）。
+    """
+    if res_json is _NON_JSON_BODY:
+        result['risk_ctrl'] = True
+        result['error'] = f'{label}响应不是 JSON（疑似验证页），HTTP {result["http_status"]}'
+        return result
+    if res_json is None:
+        result['error'] = f'{label}响应 JSON 解析失败（HTTP {result["http_status"]}）'
+        return result
+    ret_values = res_json.get('ret', [])
+    ret_text = ";".join(str(r) for r in ret_values)
+    if any(marker in ret_text for marker in _RISK_CTRL_MARKERS):
+        result['risk_ctrl'] = True
+        result['error'] = f'{label}接口命中风控: {ret_text}'
+    elif any(code in ret_text for code in _LOGIN_EXPIRED_RET_CODES):
+        result['auth_failed'] = True
+        result['error'] = f'账号登录态失效，请重新登录: {ret_text}'
+    elif any(code in ret_text for code in _TOKEN_RETRY_RET_CODES):
+        result['token_expired'] = True
+        result['error'] = f'{label}接口令牌失效: {ret_text}'
+    elif result['http_status'] != 200:
+        result['error'] = f'{label}接口 HTTP 状态码异常: {result["http_status"]}'
+    elif not any('SUCCESS' in str(r) for r in ret_values):
+        result['error'] = f'{label}接口返回失败: {ret_text}'
+    else:
+        result['success'] = True
+        result['res_json'] = res_json
+    return result
+
+
+async def fetch_search_page(
+    session: Any,
+    cookies_str: str,
+    keyword: str,
+    *,
+    page_number: int = 1,
+    sort_field: str = "",
+    sort_value: str = "",
+    search_filter: str = "",
+) -> Dict[str, Any]:
+    """单次搜索请求（原始响应供 utils/product_selection 解析）。
+
+    只发一次请求、绝不重试、绝不 sleep——令牌轮换、重试计时、预算计数
+    全部由 sampler（utils/product_selection/sampler.py）驱动：
+    - risk_ctrl=True → 命中风控标记或响应非 JSON（验证页特征），调用方应中止扫描并熔断；
+    - auth_failed=True → 登录态失效，扫描 failed，不熔断；
+    - token_expired=True → 令牌失效/为空，new_token 为从 Set-Cookie 提取的新令牌（可能为 ''),
+      调用方更新 Cookie 后重新走限流器再发一次；
+    - http_status 非 200 时 success 必为 False（5xx 连续 2 次的中止判定由调用方维护）。
+
+    返回 {success, res_json, error, risk_ctrl, auth_failed, token_expired, new_token, http_status}。
+    """
+    from utils.xianyu_utils import generate_sign
+
+    data_val = build_search_payload(
+        keyword, page_number, sort_field=sort_field, sort_value=sort_value,
+        extra_search_filter=search_filter,
+    )
+    cookies_str = cookies_str or ""
+    timestamp = str(int(time.time() * 1000))
+    sign = generate_sign(timestamp, _split_token(cookies_str), data_val)
+    params = _mtop_request_params(SEARCH_API, 'a21ybx.search.0.0', timestamp, sign)
+    result = _new_fetch_result()
+    try:
+        headers = {'cookie': cookies_str}
+        async with session.post(SEARCH_URL, params=params, data={'data': data_val},
+                                headers=headers) as response:
+            status, new_token, content_type, body = await _read_mtop_response(response)
+    except Exception as e:
+        result['error'] = f'搜索请求异常: {e}'
+        return result
+    result['http_status'] = status
+    result['new_token'] = new_token
+    return _finalize_fetch_result(result, _parse_mtop_body(body, content_type), '搜索')
